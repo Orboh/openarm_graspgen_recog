@@ -86,10 +86,41 @@ if [ $SHARED = 0 ]; then  # ~/projects/openarm-grasp を指す値を、この ch
     val=${!v}; [[ $val == "$HOME/projects/openarm-grasp"* ]] && export "$v=${val/#$HOME\/projects\/openarm-grasp/$REPO}"
   done
 fi
+# 口を決める（2026-11-30 Shreyan）: 既定の口から 1 つずつ上へ見て、
+#   - この checkout（同じフォルダ）の同じサーバー（同じ script・同じ腕）が待っていれば、その口を使う（立て直さない）
+#   - ほかのプロセス（別の checkout の常駐など）が使っていれば、次の口へ
+#   - 空いていれば、その口に立てる
+# この実行で決めた口は TAKEN に入れ、ほかのサーバーに同じ口を渡さない。GRASP_FIXED_PORTS=1 で前のとおり（既定の口のまま）
+REPO_P=$(cd "$REPO" && pwd -P)  # /proc/<pid>/cwd は実際の場所（Orin は ~/projects → /data/projects）
+TAKEN=" "
+pick_port() {  # pick_port <変数名> <既定の口> <cmdline に含む文字列> [<含まない文字列>]: 決めた口を <変数名> に入れる
+  local var=$1 base=$2 want=$3 avoid=${4:-} p pid cmd
+  if [ "${GRASP_FIXED_PORTS:-0}" = 1 ]; then printf -v "$var" '%s' "$base"; TAKEN="$TAKEN$base "; return 0; fi
+  for p in $(seq "$base" $((base + 100))); do
+    case "$TAKEN" in *" $p "*) continue;; esac
+    if ! ss -ltn 2>/dev/null | grep -qE "[:.]$p[[:space:]]"; then
+      printf -v "$var" '%s' "$p"; TAKEN="$TAKEN$p "; return 0
+    fi
+    pid=$(ss -ltnp 2>/dev/null | grep -E "[:.]$p[[:space:]]" | grep -oE 'pid=[0-9]+' | head -1 | cut -d= -f2 || true)
+    [ -n "$pid" ] && [ "$(readlink "/proc/$pid/cwd" 2>/dev/null)" = "$REPO_P" ] || continue
+    cmd=$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null || true)
+    if [[ $cmd == *"$want"* ]] && { [ -z "$avoid" ] || [[ $cmd != *"$avoid"* ]]; }; then
+      printf -v "$var" '%s' "$p"; TAKEN="$TAKEN$p "; return 0
+    fi
+  done
+  echo "[pipeline] $base から上に空いている口が無い" >&2; return 1
+}
+_p=""
+pick_port CU_PORT_L "$CU_PORT_L" "grasp/curobo/server.py" "--arm right"
+pick_port CU_PORT_R "$CU_PORT_R" "grasp/curobo/server.py --arm right"
+pick_port _p "${RESIDENT##*:}" "resident_plan.py"; RESIDENT=${RESIDENT%:*}:$_p; CAMSRV=$RESIDENT
+pick_port _p "${RECOG##*:}" "recog_server.py"; RECOG=${RECOG%:*}:$_p
+pick_port ARM_PORT_L "$ARM_PORT_L" "arm_server.py --arm left"
+pick_port ARM_PORT_R "$ARM_PORT_R" "arm_server.py --arm right"
 # cuRobo の口を機械ごとの値に読み替える（置き場の env は 5558・5559 を書いている）
 [ -n "${GRASP_CUROBO:-}" ] && export GRASP_CUROBO=localhost:$CU_PORT_L
 [ -n "${GRASP_CUROBO_RIGHT:-}" ] && export GRASP_CUROBO_RIGHT=localhost:$CU_PORT_R
-[ -n "$HOST_ENV" ] && echo "[pipeline] 機械: $HOST（$HOST_ENV）・cuRobo :$CU_PORT_L/:$CU_PORT_R・腕 :$ARM_PORT_L/:$ARM_PORT_R・計画 $RESIDENT・切り出し $RECOG"
+echo "[pipeline] ${HOST:+機械: $HOST・}cuRobo :$CU_PORT_L/:$CU_PORT_R・腕 :$ARM_PORT_L/:$ARM_PORT_R・計画 $RESIDENT・切り出し $RECOG"
 # 置き場（grasp/bins.py・2026-11-30 Shreyan）: 材質ごとの決まった所。円の中は拾わない（置いた物は障害物として残る）
 BIN_EXCL=$($PY "$REPO/grasp/bins.py" excl)
 BIN_PLACED=""  # 置き場に置いた所 "x,y;..."（次の物は空いている所から置く）
