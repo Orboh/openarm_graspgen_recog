@@ -615,9 +615,23 @@ resident_srv() {  # 計画の常駐（胸のカメラ・計画・置き先・:55
   local t0 log=$LOGDIR/server_camera.log; t0=$(now)
   mkdir -p "$LOGDIR"
   echo "[pipeline] 計画の常駐（${nocam:-胸のカメラ・}計画・置き先）を立てる"
-  setsid nohup $PLAN_PY grasp/tools/resident_plan.py --serve "tcp://*:${RESIDENT##*:}" $nocam > "$log" 2>&1 < /dev/null &
+  # GRASP_RESIDENT_PYTHONPATH: Orin では pyrealsense2 の場所（GraspGenX の venv に入っていない）
+  PYTHONPATH=$PYTHONPATH${GRASP_RESIDENT_PYTHONPATH:+:$GRASP_RESIDENT_PYTHONPATH} \
+    setsid nohup $PLAN_PY grasp/tools/resident_plan.py --serve "tcp://*:${RESIDENT##*:}" $nocam > "$log" 2>&1 < /dev/null &
   for _ in $(seq 1 120); do grep -q "で待つ" "$log" 2>/dev/null && { tev "0 start planning resident" "$t0"; return 0; }; sleep 0.5; done
   echo "[pipeline] 計画の常駐が立たない（$log）" >&2
+  tail -3 "$log" >&2
+}
+ggx_srv() {  # GraspGenX のサーバー（:5556）が無ければ立てる（GRASP_GGX_SERVER_PY がある機械だけ・Orin）。止めない（ほかの人も使う）
+  [ -n "${GRASP_GGX_SERVER_PY:-}" ] || return 0
+  ss -ltn | grep -q ":5556 " && return 0
+  local t0 log=$LOGDIR/server_graspgenx.log; t0=$(now)
+  mkdir -p "$LOGDIR"
+  echo "[pipeline] GraspGenX のサーバー（:5556）が無いので立てる"
+  (cd "$GGX" && setsid nohup "$GRASP_GGX_SERVER_PY" client-server/graspgenx_server.py --config ext/graspgenx_checkpoints/release \
+      --assets_dir ext/gripper_descriptions/gripper_descriptions/assets --port 5556 > "$log" 2>&1 < /dev/null &)
+  for _ in $(seq 1 240); do ss -ltn | grep -q ":5556 " && { tev "0 start GraspGenX server" "$t0"; return 0; }; sleep 1; done
+  echo "[pipeline] GraspGenX のサーバーが立たない（$log）" >&2; return 1
 }
 recog_srv() {  # 切り出しと材質の常駐（:5561）: 立っていなければ立てる。読み込みに約 15 秒。終わっても止めない（次の回も読み込まずに済む）
   ss -ltn | grep -q ":${RECOG##*:} " && return 0
@@ -698,6 +712,7 @@ finish() {
 }
 # 常駐がコードを直す前に立っていれば立て直す・計画の常駐が無ければ立てる（録画はこの常駐が持つので、録画を始める前に）
 for p in "${RESIDENT##*:}" "${RECOG##*:}" $CU_PORT_L $CU_PORT_R; do stale_restart "$p"; done
+ggx_srv  # 計画の常駐は起動時に GraspGenX で温めるので先に
 resident_srv
 # --record: 胸のカメラ（計画の常駐が持っている）で、回の全部を grasp/runs/pipeline_<日時>.mp4 に録る（2026-11-23 Shreyan）
 if [ $RECORD = 1 ]; then
