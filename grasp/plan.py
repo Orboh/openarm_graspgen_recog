@@ -46,6 +46,20 @@ if "tcp_in_link7_taught_m" in CFG:  # shift the gripper base by the offset betwe
     _tcp_model = np.array([0, 0, CFG["hand_mount_face_z_in_link7_m"] + CFG["flange_to_tip_m"] - 0.015])
     T_L7_G[:3, 3] += np.array(CFG["tcp_in_link7_taught_m"]) - _tcp_model
 T_L7_G_LEFT = T_L7_G
+# 腕ごとの狙いのずれ（腕の付け根の座標 [m]・2026-11-30 Shreyan）: 実機の爪が、モデルの爪より GRASP_AIM_OFFSET_*_M の逆向きに
+# ずれているときに、掴む姿勢の目標をこの分だけずらして狙う（物・障害物の位置は変えない）。左は GRASP_AIM_OFFSET_LEFT_M="x,y,z"、
+# 右は GRASP_AIM_OFFSET_RIGHT_M。2026-11-30 北九州（Orin）: 左の爪は思っているより 3.5 mm 右（-y）にある（人が実機で見た）→ 左は +y 3.5 mm を狙う
+AIM_OFFSET = {s: np.array([float(v) for v in os.environ.get(f"GRASP_AIM_OFFSET_{s.upper()}_M", "0,0,0").split(",")])
+              for s in ("left", "right")}
+
+
+def aim(T: np.ndarray, side: str) -> np.ndarray:
+    """掴む姿勢 T（腕の付け根の座標）を、その腕の狙いのずれ（AIM_OFFSET）だけ動かした物。"""
+    if not AIM_OFFSET[side].any():
+        return T
+    T = T.copy()
+    T[:3, 3] += AIM_OFFSET[side]
+    return T
 
 
 def t_l7_g(side: str) -> np.ndarray:
@@ -489,7 +503,7 @@ def main(argv=None) -> int:
         inv = np.linalg.inv(T_L7_G)
         for rank, i in enumerate(order[:a.max_try]):
             for flip in (False, True):
-                Tg = Gb[i] @ (FLIP if flip else np.eye(4))
+                Tg = aim(Gb[i] @ (FLIP if flip else np.eye(4)), side)  # 腕ごとの狙いのずれ（AIM_OFFSET）
                 Tpre = Tg.copy(); Tpre[:3, 3] -= a.pregrasp * Tg[:3, 2]
                 Tlift = Tg.copy(); Tlift[:3, 3] += [0, 0, a.lift]
                 keys.append((rank, flip)); Tg_l7.append(Tg @ inv); Tpre_l7.append(Tpre @ inv); Tlift_l7.append(Tlift @ inv)
@@ -559,7 +573,7 @@ def main(argv=None) -> int:
         pre_ik = curobo_ik_all(side, ik, T_L7_G, q_pref, box_lo, box_hi) if use_curobo_ik() else None
         for rank, i in enumerate(order[:a.max_try]):
             for flip in (False, True):
-                Tg = Gb[i] @ (FLIP if flip else np.eye(4))
+                Tg = aim(Gb[i] @ (FLIP if flip else np.eye(4)), side)  # 腕ごとの狙いのずれ（AIM_OFFSET）
                 Tpre = Tg.copy(); Tpre[:3, 3] -= a.pregrasp * Tg[:3, 2]
                 Tlift = Tg.copy(); Tlift[:3, 3] += [0, 0, a.lift]
                 qs, ok_all, seed = [], True, q0
