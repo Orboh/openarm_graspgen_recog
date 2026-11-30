@@ -154,6 +154,11 @@ def ik(T_link7, seed_deg=None, return_seeds: int = 4, lm_only: bool = False):
     return np.asarray(rep["q_deg"], float), np.asarray(rep["ok"], bool)
 
 
+def set_lane(gap: Optional[float]) -> None:
+    """両腕を同時に動かす間の壁（server.py の lane_box）を入れる（gap [m]）・外す（None）。"""
+    _call({"op": "set_lane", "gap": None if gap is None else float(gap)}, timeout_ms=30000)
+
+
 def set_other_arm(q_deg: Optional[Sequence[float]]) -> None:
     """休んでいるもう片方の腕の姿勢（lerobot の度）を入れ替える。None で外す。起動時はもう片方の休みの姿勢が入っている。"""
     _call({"op": "set_other_arm", "q_deg": None if q_deg is None else [float(v) for v in q_deg]}, timeout_ms=30000)

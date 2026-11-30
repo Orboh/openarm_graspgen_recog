@@ -260,7 +260,9 @@ def main(argv=None) -> int:
             tb_xy = (obj @ T_bc[:3, :3].T + T_bc[:3, 3])[:, :2]
             tc = tb_xy.mean(0); _w, _V = np.linalg.eigh(np.cov((tb_xy - tc).T)); tR = _V[:, ::-1]
             t_lo, t_hi = np.percentile((tb_xy - tc) @ tR, 2, axis=0) - 0.01, np.percentile((tb_xy - tc) @ tR, 98, axis=0) + 0.01
-            for k, f in enumerate(sorted(_glob.glob(os.path.join(a.cap_dir, "object_alt_*.npy")))):
+            # object_ex_*: 拾わない物（置き場に置いた物・届く範囲の外の物・thor_snap.py・2026-11-30 Shreyan）も障害物にする
+            for k, f in enumerate(sorted(_glob.glob(os.path.join(a.cap_dir, "object_alt_*.npy")))
+                                  + sorted(_glob.glob(os.path.join(a.cap_dir, "object_ex_*.npy")))):
                 pb = np.load(f) @ T_bc[:3, :3].T + T_bc[:3, 3]
                 if len(pb) < 20:
                     continue

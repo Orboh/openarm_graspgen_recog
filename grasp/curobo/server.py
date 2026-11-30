@@ -31,6 +31,8 @@ grasp/curobo/client.py で呼ぶ。周りの物は起動時に GRASP_WORLD_YML �
       T_grasp は掴む姿勢の link7（その腕の付け根の座標）。2026-11-23 Munenori
   {"op": "set_other_arm", "q_deg": [..7] か None} → 休んでいるもう片方の腕の姿勢を入れ替える（None で外す）。
       起動時はもう片方の休みの姿勢（左のサーバーは GRASP_REST_RIGHT・右は GRASP_REST）。無ければ入れない（片腕の置き場）
+  {"op": "set_lane", "gap": 0.10 か None} → ロボットの真ん中の面の向こう側に壁の箱（lane_wall）を入れる・外す。
+      障害物の入れ替え（set_points・set_boxes）では消えない。両腕を同時に動かす間だけ入れる（run_pipeline.sh・2026-11-30 Shreyan）
 
 右腕（2026-11-22 Munenori）: --arm right（既定 port 5559）で立てると、関節角は右腕の lerobot の度で受け、左のモデルを鏡に写して
 答える（model.MirroredArm・planner.MirroredPlanner）。link の名前は左と同じ "link4" などで返す。左右のサーバーを 1 つずつ立てる:
@@ -136,6 +138,15 @@ def set_points(arm: ArmSpheres, req) -> tuple:
     return boxes, {"n_in": n_in, "n_after_arm": int(len(P))}
 
 
+def lane_box(side: str, gap: float) -> dict:
+    """両腕を同時に動かす間の壁（2026-11-30 Shreyan）。この腕から見て、ロボットの真ん中の面（付け根の座標の y = 0）の
+    向こう側（左腕なら y < -gap/2・右腕なら y > +gap/2）を丸ごと箱にする。cuRobo の当たり判定・回り込み・plan_grasp・IK が
+    どれもこの箱をよけるので、壁を入れた腕は真ん中の面を越えない。もう片方の腕も反対向きの壁を持つので、2 本の腕の間は
+    いつも gap より広い（2026-11-25 に両腕が当たったのは、それぞれのサーバーがもう片方の腕を休みの姿勢でしか見ていなかったため）。"""
+    s = -1.0 if side == "left" else 1.0
+    return {"name": "lane_wall", "dims": [1.6, 1.0, 2.5], "pose": [0.3, s * (gap / 2 + 0.5), 0.25, 1.0, 0.0, 0.0, 0.0]}
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--arm", choices=["left", "right"], default="left", help="どちらの腕の当たりを見るか（右は左のモデルの鏡写し）")
@@ -151,6 +162,7 @@ def main() -> int:
     arm = ArmSpheres() if a.arm == "left" else MirroredArm(ArmSpheres(side="right"))
     world = load_world(a.world)
     base_cuboids = list(world["cuboid"])  # 置き場の箱。カメラで見た障害物（seen_*）はこの後ろに足し、要求ごとに入れ替える
+    lane, seen_boxes = [], []  # 両腕を同時に動かす間の壁（set_lane）・カメラで見た障害物（set_points・set_boxes が入れ替える）
     meshes = [MeshDistance(m) for m in world["mesh"]]
     other_q = os.environ.get("GRASP_REST" if a.arm == "right" else "GRASP_REST_RIGHT")
     oa = other_arm_obstacle(a.arm, [float(v) for v in other_q.split(",")] if other_q else None)
@@ -191,7 +203,8 @@ def main() -> int:
                     boxes, info = set_points(arm, req)
                 else:
                     boxes, info = list(req.get("boxes") or []), {}
-                world["cuboid"] = base_cuboids + boxes
+                seen_boxes = boxes
+                world["cuboid"] = base_cuboids + lane + seen_boxes  # 壁は障害物を入れ替えても残す
                 planner_dirty = gik_dirty = True  # 経路計画の障害物は、回り込みを作るときに入れ替える（毎フレームだと重い）
                 names = [c["name"] for c in world["cuboid"]] + [m.name for m in meshes] + [sg["name"] for sg in world["spheres"]]
                 rep = {"boxes": boxes, **info}
@@ -199,6 +212,15 @@ def main() -> int:
                     print(f"[curobo] {op}: 障害物の箱 {len(boxes)} 個 " + " ".join(
                         f"{b['name']}(中心 {np.round(b['pose'][:3], 2).tolist()}・大きさ {np.round(b['dims'], 2).tolist()})" for b in boxes)
                         + (f"（点 {info['n_in']} → 腕を消して {info['n_after_arm']}）" if info else ""), flush=True)
+            elif op == "set_lane":  # {"gap": m か None}: 真ん中の面の壁を入れる・外す（None）
+                gap = req.get("gap")
+                lane = [] if gap is None else [lane_box(a.arm, float(gap))]
+                world["cuboid"] = base_cuboids + lane + seen_boxes
+                planner_dirty = gik_dirty = True
+                names = [c["name"] for c in world["cuboid"]] + [m.name for m in meshes] + [sg["name"] for sg in world["spheres"]]
+                rep = {"lane": None if gap is None else float(gap)}
+                print(f"[curobo] set_lane: " + ("壁を外した" if gap is None else f"真ん中の面から {float(gap) / 2 * 100:.1f} cm 向こうに壁"),
+                      flush=True)
             elif op == "set_other_arm":
                 oa = other_arm_obstacle(a.arm, req.get("q_deg"))
                 world["spheres"] = [oa] if oa else []

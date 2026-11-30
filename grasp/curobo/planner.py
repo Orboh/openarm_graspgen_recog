@@ -58,6 +58,15 @@ class DetourPlanner:
         )
         self.mp = MotionPlanner(cfg)
         self.mp.disable_link_collision(PLAN_DISABLE_LINKS)
+        # 2026-11-29 Munenori: plan_grasp の差し込む・持ち上げる区間（手先の直線）の試行回数。cuRobo v0.9.0 は
+        # MotionPlanner の中で GraspPhasePlanner(max_attempts=20) に固定していて、作れない掴み方は 20 回（Orin で 約 9 秒）
+        # 試してから失敗を返す。作れるときは 1 回目で通る（plan_grasp 全体で 1.8〜2.8 秒）ので、
+        # GRASP_CUROBO_GRASP_ATTEMPTS（例 4）で減らして、作れない掴み方を早く外す。付けなければ cuRobo のまま（20）
+        n_att = int(os.environ.get("GRASP_CUROBO_GRASP_ATTEMPTS", "0") or 0)
+        gpp = getattr(self.mp, "_grasp_phase_planner", None)
+        if n_att > 0 and gpp is not None and hasattr(gpp, "_max_attempts"):
+            gpp._max_attempts = n_att
+            print(f"[curobo] plan_grasp の差し込む・持ち上げる区間の試行を {n_att} 回にした（cuRobo の既定 20）", flush=True)
         self.mp.warmup(enable_graph=WARM_GRAPH, num_warmup_iterations=2)
         self.joint_names = list(self.mp.joint_names)
 

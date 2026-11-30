@@ -211,7 +211,8 @@ def serve(addr, snap, process, cam=None):
                 from grasp import plan as _plan
                 from grasp.tools import plan_place as _place
                 from grasp import dual as _dual  # 両腕を同時に動かしてよいか（2026-11-25 Shreyan）
-                mod = {"plan": _plan, "place": _place, "dual": _dual}[req["script"]]
+                from grasp.tools import world_ctl as _world  # 腕の cuRobo の壁・もう片方の腕（2026-11-30 Shreyan）
+                mod = {"plan": _plan, "place": _place, "dual": _dual, "world": _world}[req["script"]]
                 for kk, vv in (req.get("env") or {}).items():
                     os.environ[str(kk)] = str(vv)
                 t0 = time.time()
@@ -233,6 +234,7 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--q", default=None, help="計画の始まりの関節角（lerobot の度・7 つ）。--serve では頼みごとに受け取る")
     ap.add_argument("--serial", default=os.environ.get("GRASP_CHEST_SERIAL", "344422070898"))
+    ap.add_argument("--no-camera", action="store_true", help="胸のカメラを開かない（ほかの常駐が持っているとき・計画と置き先だけ受ける）")
     ap.add_argument("--frames", type=int, default=4, help="1 回の撮影で重ねる枚数（capture.py の既定は 10・--fast は 4）")
     ap.add_argument("--snap-args", default="--band 0.18,0.45,-0.10,0.45 --zmin 0.22 --zmax 0.70 --hmax 0.15")
     ap.add_argument("--plan-args", default="--max-tilt 45 --rounds 15 --min-score 0.5 --max-try 400 "
@@ -280,7 +282,8 @@ def main() -> int:
     import graspgenx.serving  # noqa: F401  （torch・trimesh も入る。1 回目の推論が遅い原因）
     T["読み込み"] = time.time() - t
     t = time.time()
-    cam = Camera(a.serial)
+    # --no-camera: 胸のカメラはほかの常駐（Orin では grasp/tools/cam_server.py など）が持っている。計画だけ受ける（2026-11-30 Shreyan）
+    cam = None if a.no_camera else Camera(a.serial)
     T["カメラの起動と明るさの安定"] = time.time() - t
     t = time.time()
     rng = np.random.default_rng(0)
@@ -293,6 +296,8 @@ def main() -> int:
         """撮って保存する。(回のフォルダ名, 段ごとの時間) を返す。"""
         tt = {}
         t = time.time()
+        if cam is None:
+            raise RuntimeError("--no-camera で立てている（撮るのはカメラを持っている常駐に頼む）")
         color, depth, K, intr = cam.grab(a.frames)
         tt["撮る"] = time.time() - t
         name = f"{prefix}_{time.strftime('%Y%m%d_%H%M%S')}"
@@ -504,7 +509,8 @@ def main() -> int:
                 k += 1
                 cycle(k)
     finally:
-        cam.close()
+        if cam is not None:
+            cam.close()
     return 0
 
 

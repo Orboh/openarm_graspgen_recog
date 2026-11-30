@@ -21,12 +21,20 @@
 # 置き場の env は ~/projects/openarm-grasp の設定を指すので、既定ではこの checkout の grasp/config に読み替える（--shared-config で読み替えない）
 set -euo pipefail
 REPO=$(cd "$(dirname "$0")/../.." && pwd)
+# 機械ごとの値（2026-11-30 Shreyan）: GRASP_HOST か、ホスト名に orin を含めば grasp/config/hosts/orin.env（口・GPU の設定）
+HOST=${GRASP_HOST:-}; [ -z "$HOST" ] && case "$(hostname)" in *orin*) HOST=orin;; esac
+HOST_ENV=""; [ -n "$HOST" ] && [ -f "$REPO/grasp/config/hosts/$HOST.env" ] && HOST_ENV=$REPO/grasp/config/hosts/$HOST.env
+[ -n "$HOST_ENV" ] && { set -a; . "$HOST_ENV"; set +a; }
 PY=${RECOG_PY:-$HOME/work/recog/.venv/bin/python}
 GGX=${GRASPGENX_DIR:-$HOME/work/GraspGenX}
 PLAN_PY=${PLAN_PY:-$GGX/.venv/bin/python}
 ARM_PY=${ARM_PY:-$HOME/projects/lerobot/.venv/bin/python}
 RESIDENT=${GRASP_RESIDENT:-tcp://localhost:5560}
 RECOG=${GRASP_RECOG:-tcp://localhost:5561}  # 切り出しと材質の常駐（grasp/tools/recog_server.py・YOLOE と SigLIP2 を読み込んだまま）
+CAMSRV=$RESIDENT  # 撮るのを頼む口（計画の常駐がカメラを持たないときは GRASP_CAM_SHARED・resident_srv が決める）
+ARM_PORT_L=${GRASP_ARM_PORT_LEFT:-5562}; ARM_PORT_R=${GRASP_ARM_PORT_RIGHT:-5563}        # 常駐の腕（arm_server.py）
+CU_PORT_L=${GRASP_CUROBO_PORT_LEFT:-5558}; CU_PORT_R=${GRASP_CUROBO_PORT_RIGHT:-5559}    # cuRobo（server.py）
+LANE_GAP=${GRASP_LANE_GAP:-0.10}  # 両腕を同時に動かすときの真ん中の壁の間 [m]（grasp/dual.py・server.py の set_lane）
 SITE=kitakyushu-collect; YOLOE=1; SHARED=0; Q=""; LIVE=0; GO=0; N=0; RECORD=0; DUAL=1; OVERLAP=1; ARM_PIDS=""
 NEXT_D=""; NEXT_FRAME=""; LAST_FRAME=""  # 前の回で用意した次の物・次の回で使う撮った回・いちばん新しい 1 枚（2026-11-25 Shreyan）
 # --isolation-gap: 開いた爪は物の両側へ約 2.6 cm 出るので、孤立は 5 cm 以上（3 cm だと隣と 3 cm のバーを先に選び、掴めなかった）
@@ -43,7 +51,8 @@ PLACE_ARGS="--yaw-auto --carry-h 0.06"
 #   拾う物の箱は YOLOE の mask の点だけで作る（--target-grow 0・色で切り出した点は物の一部のことがあったので 4 cm 広げていたが、mask は物の全体で、
 #   広げると隣の物や机の点まで入り、24 cm のバーの箱が 30 × 18 cm になって右腕の近づく区間が止まった・2026-11-25 Shreyan）。
 #   爪は raise で止まらずに pregrasp へ動く間に開く。plan_grasp で近づけなければ前の動き（区間ごとに確かめる）で近づく（--approach-fallback）
-RUN_ARGS="--transit-dps 75 --near-dps 20 --lift-dps 20 --place-dps 20 --carry-dps 75 --gripper-dps 120 --hold-s 0 --close-wait 0.2 --fix-s 0.3 --transit-tol 3 --open-during-approach --approach-fallback --target-grow 0"
+# --smooth-chain（2026-11-29 Munenori の枝から・2026-11-30 Shreyan）: 回り込みの経由点ごとに止まらず 1 本の軌道でたどる
+RUN_ARGS="--transit-dps 75 --near-dps 20 --lift-dps 20 --place-dps 20 --carry-dps 75 --gripper-dps 120 --hold-s 0 --close-wait 0.2 --fix-s 0.3 --transit-tol 3 --open-during-approach --approach-fallback --target-grow 0 --smooth-chain"
 CAP=""
 while [ $# -gt 0 ]; do
   case $1 in
@@ -77,6 +86,17 @@ if [ $SHARED = 0 ]; then  # ~/projects/openarm-grasp を指す値を、この ch
     val=${!v}; [[ $val == "$HOME/projects/openarm-grasp"* ]] && export "$v=${val/#$HOME\/projects\/openarm-grasp/$REPO}"
   done
 fi
+# cuRobo の口を機械ごとの値に読み替える（置き場の env は 5558・5559 を書いている）
+[ -n "${GRASP_CUROBO:-}" ] && export GRASP_CUROBO=localhost:$CU_PORT_L
+[ -n "${GRASP_CUROBO_RIGHT:-}" ] && export GRASP_CUROBO_RIGHT=localhost:$CU_PORT_R
+[ -n "$HOST_ENV" ] && echo "[pipeline] 機械: $HOST（$HOST_ENV）・cuRobo :$CU_PORT_L/:$CU_PORT_R・腕 :$ARM_PORT_L/:$ARM_PORT_R・計画 $RESIDENT・切り出し $RECOG"
+# 置き場（grasp/bins.py・2026-11-30 Shreyan）: 材質ごとの決まった所。円の中は拾わない（置いた物は障害物として残る）
+BIN_EXCL=$($PY "$REPO/grasp/bins.py" excl)
+BIN_PLACED=""  # 置き場に置いた所 "x,y;..."（次の物は空いている所から置く）
+RELAYED=""     # 届かない置き場の手前（真ん中の向こう）に仮に置いた所。次の回にもう片方の腕が拾う。ここからもう一度は仮に置かない
+SKIPPED=""     # 掴めない・置けない物の所 "x,y,0.03;..."（次の回から選ばない・物が無くなったら 1 度だけ外してやり直す）
+SWEPT=0
+echo "[pipeline] 置き場: $BIN_EXCL（x,y,半径・GRASP_BINS で変える）"
 export PYTHONPATH=$REPO:$GGX
 Q=${Q:-$GRASP_REST}
 QR=${GRASP_REST_RIGHT:-}  # 右腕の今の角度（--go では常駐の腕から回ごとに読む・2026-11-25 Shreyan）
@@ -129,7 +149,7 @@ tev() {  # tev <段の名前> <始まりの時刻> [JSON に足す "key":値,...
 
 capture() {  # 撮って、回のフォルダ（絶対パス）を出す
   local cap tc; tc=$(now)
-  cap=$($PY - "$RESIDENT" <<'EOF' 2>/dev/null || true
+  cap=$($PY - "$CAMSRV" <<'EOF' 2>/dev/null || true
 import sys, zmq
 s = zmq.Context.instance().socket(zmq.REQ); s.setsockopt(zmq.RCVTIMEO, 20000); s.setsockopt(zmq.LINGER, 0)
 s.connect(sys.argv[1]); s.send_json({"op": "capture"}); r = s.recv_json()
@@ -146,23 +166,38 @@ EOF
 }
 
 skip_here() {  # 掴めない・置けない物は覚えて、次の回からは次の物を選ぶ（2026-11-23: 届かない物で止まり、残りの物に進まなかった）
-  PLACED="${PLACED:+$PLACED;}$($PY -c "import json,sys;c=json.load(open(sys.argv[1]))['chosen']['centroid'];print('%.3f,%.3f,0.03'%tuple(c))" "$1/pick.json")"
-  echo "[pipeline] この物は次の回から選ばない"
+  # 物が無くなったら、ここで外した物を 1 度だけやり直す（main の SWEPT・2026-11-30 Shreyan）
+  SKIPPED="${SKIPPED:+$SKIPPED;}$($PY -c "import json,sys;c=json.load(open(sys.argv[1]))['chosen']['centroid'];print('%.3f,%.3f,0.03'%tuple(c))" "$1/pick.json")"
+  echo "[pipeline] この物は次の回から選ばない（物が無くなったら 1 度だけやり直す）"
 }
 
-arm_for() {  # arm_for <材質> <物の中心の y [m]>: どちらの腕で掴むか（2026-11-25 Shreyan の決め方）
-  # 両肩を結ぶ線に垂直で、ロボットの真ん中を通る面（腕の付け根の座標の y = 0・肩は y = ±0.0935）で分ける。
-  # 面より右（y < 0）は右腕、ただし木は左腕（木の置き先は左）。面より左（y >= 0）は左腕、ただし金属は右腕（金属の置き先は右）
-  awk -v m="$1" -v y="$2" 'BEGIN{ if (y < 0) print (m == "wood" ? "left" : "right"); else print (m == "metal" ? "right" : "left") }'
+near_any() {  # near_any <x> <y> <"x,y;..."> : どれかから 6 cm 以内なら 0
+  [ -n "$3" ] || return 1
+  $PY -c "import sys,math;x,y=map(float,sys.argv[1:3]);sys.exit(0 if any(math.hypot(x-float(a),y-float(b))<0.06 for a,b,*_ in (p.split(',') for p in sys.argv[3].split(';') if p)) else 1)" "$1" "$2" "$3"
+}
+
+obj_xy() {  # obj_xy <回>: 拾う物の中心 "x y"
+  $PY -c "import json,sys;c=json.load(open(sys.argv[1]))['chosen']['centroid'];print('%.3f %.3f'%tuple(c[:2]))" "$1/pick.json"
+}
+
+world() {  # world <腕> [--lane gap|none] [--other-q q]: その腕の cuRobo のサーバーの壁・もう片方の腕（grasp/tools/world_ctl.py）
+  { inproc "$RESIDENT" run world --arm "$@" || [ $? -ne 99 ] || $PLAN_PY grasp/tools/world_ctl.py --arm "$@"; } 2>&1 | grep "^\[world\]" || true
+}
+
+arm_for() {  # arm_for <材質> <物の中心の y [m]>: どちらの腕で掴むか（grasp/bins.py の arm_for・2026-11-30 Shreyan）
+  # 物のある側の腕（右 y < 0・左 y > 0）。両腕が届く真ん中（|y| ≤ 8 cm）は、その材質の置き場に届く腕（wood 左・metal 右・composite 両方）。
+  # 前（2026-11-25）は材質で腕を決めたので、右の木を左腕で取りに行って届かず、その物を外していた
+  $PY "$REPO/grasp/bins.py" arm "$1" "$2"
 }
 
 prep_obj() {  # prep_obj <回> <回のフォルダ> <外す所 "x,y,r;..."> <腕を決めるなら left|right> [<先に見る 1>] [<動いている腕>] [<切り出し済み 1>]:
   # 切り出し・材質・掴み方・置き先。0 = 計画と置き先が立った（P_D・P_NAME・P_MAT・P_CONF・P_ISO・P_T0・P_ARM に入れる）・
   # 1 = 拾う物が無い・2 = 計画か置き先が立たない・4 = 決めた腕に合わない物（両腕を同時に動かすための 2 つ目の物を探すとき）・
+  # 6 = 切り出しそのものが失敗した（物が無いのではない。前は 1 と同じに扱い、物を残したまま「終わり」にしていた・2026-11-30 Shreyan）・
   # 5 = 動いている腕の物なので、切り出しと腕を決めるだけで止めた（その腕の cuRobo のサーバーの周りの物を、動いている回の途中で
   #     入れ替えないため。計画はその腕が終わってから「切り出し済み」で呼ぶ）
   # 先に見る（前の物を腕が動かしている間に次の物を用意する・2026-11-25 Shreyan）ときは、立たなくても記録（CSV）と「選ばない」を残さない
-  local k=$1 src=$2 excl=$3 force=$4 pre=${5:-} busy=${6:-} done_snap=${7:-} override=${8:-} t0 NAME D mat="" conf="" iso="" cy=0
+  local k=$1 src=$2 excl=$3 force=$4 pre=${5:-} busy=${6:-} done_snap=${7:-} override=${8:-} t0 NAME D mat="" conf="" iso="" cy=0 cx=0.25
   t0=$(date +%s.%N)
   NAME=$(basename "$src")
   if [ "$(cd "$(dirname "$src")" && pwd)" != "$REPO/grasp/runs" ]; then  # thor_snap.py --cap は grasp/runs/<名前> しか読まない
@@ -171,21 +206,36 @@ prep_obj() {  # prep_obj <回> <回のフォルダ> <外す所 "x,y,r;..."> <腕
   D=$REPO/grasp/runs/$NAME
   local ts
   if [ -z "$done_snap" ]; then
-  rm -f "$D"/{object.npy,pick.json,mask.png,plan.json,plan_left.json,plan_right.json,place_target.json,grasps_cam.npz}
+  rm -f "$D"/{object.npy,pick.json,mask.png,plan.json,plan_left.json,plan_right.json,place_target.json,grasps_cam.npz,relay}
 
   step "#$k 1/4 切り出し・拾う物・材質（$NAME）"
   ts=$(now)
-  local ex="${PLACED:+$PLACED}${excl:+${PLACED:+;}$excl}"
+  # 拾わない所: 置き場（円の中）・掴めなかった物・呼ぶ側が渡す所（動いている腕の物）
+  local ex; ex=$(printf '%s\n' "$BIN_EXCL" "$SKIPPED" "$excl" | grep -v '^$' | paste -sd';' || true)
   local sa=(--cap "$NAME" --no-view $SNAP_ARGS $([ $YOLOE = 1 ] && echo --yoloe) \
       --self-q="$Q" --self-r 0.03 --self-drop 0.04 ${QR:+--self-q-right=$QR} \
       ${ex:+--exclude-xy=$ex} --exclude-r 0.10)
-  { inproc "$RECOG" snap thor_snap "${sa[@]}" || [ $? -ne 99 ] || GRASP_T_LAUNCH=$(now) $PY grasp/tools/thor_snap.py "${sa[@]}"; } 2>&1 \
-      | grep -E "^\[snap\]|$NAME \|" || true
+  local so=""
+  so=$({ inproc "$RECOG" snap thor_snap "${sa[@]}" || [ $? -ne 99 ] || GRASP_T_LAUNCH=$(now) $PY grasp/tools/thor_snap.py "${sa[@]}"; } 2>&1) || true
+  if [ ! -f "$D/object.npy" ] && ! echo "$so" | grep -qE "pick failed: (no candidates survived|YOLOE found no objects)"; then
+    # 物が無いのではなく、切り出しが落ちた（常駐の誤り・Traceback など）: 新しいプロセスで 1 度だけやり直す
+    echo "$so" | grep -vE "^\[snap\]|$NAME \|" | tail -3 | sed 's/^/[pipeline] 切り出しの誤り: /' || true
+    echo "[pipeline] 切り出しが落ちた: 新しいプロセスでやり直す"
+    so=$(GRASP_T_LAUNCH=$(now) $PY grasp/tools/thor_snap.py "${sa[@]}" 2>&1) || true
+  fi
+  echo "$so" | grep -E "^\[snap\]|$NAME \|" || true
   tev "2 segment+pick+material (thor_snap.py)" "$ts"
-  if [ ! -f "$D/object.npy" ]; then [ -z "$force$pre" ] && echo "$k,$NAME,,,,,,nothing,$(el $t0)" >> "$LOG"; return 1; fi
+  LAST_SNAP_DROPS=$(echo "$so" | grep -oE "画面の縁に掛かるので外した mask [0-9]+ 個|床の面（RANSAC）の上の平らな領域として外した mask [0-9]+ 個" | paste -sd'・' || true)
+  if [ ! -f "$D/object.npy" ]; then
+    if echo "$so" | grep -qE "pick failed: (no candidates survived|YOLOE found no objects)"; then
+      [ -z "$force$pre" ] && echo "$k,$NAME,,,,,,nothing,$(el $t0)" >> "$LOG"; return 1
+    fi
+    echo "$so" | tail -3 | sed 's/^/[pipeline] 切り出しの誤り: /'
+    [ -z "$force$pre" ] && echo "$k,$NAME,,,,,,snaperror,$(el $t0)" >> "$LOG"; return 6
+  fi
   fi
   if [ $YOLOE = 1 ]; then
-    read -r mat conf iso cy < <($PY -c "import json,sys;c=json.load(open(sys.argv[1]))['chosen'];print(c['material'],round(c['mat_conf'],2),c['isolated'],round(c['centroid'][1],3))" "$D/pick.json")
+    read -r mat conf iso cy cx < <($PY -c "import json,sys;c=json.load(open(sys.argv[1]))['chosen'];print(c['material'],round(c['mat_conf'],2),c['isolated'],round(c['centroid'][1],3),round(c['centroid'][0],3))" "$D/pick.json")
     echo "[pipeline] 材質 $mat ($conf)・$([ "$iso" = True ] && echo 孤立 || echo 積みの上)・中心の y $cy m"
   fi
 
@@ -196,6 +246,8 @@ prep_obj() {  # prep_obj <回> <回のフォルダ> <外す所 "x,y,r;..."> <腕
   if [ -n "$force" ] && [ "$arm" != "$force" ]; then
     echo "[pipeline] 2 つ目の物（$mat・y $cy）は $arm 腕の物。$force 腕では掴まない（次の回で選ぶ）"; return 4
   fi
+  # 真ん中の物（両腕）は、動いている腕のサーバーに計画を頼まないよう、空いている腕だけで計画する
+  if [ -n "$busy" ] && [ "$arm" = both ]; then arm=$([ "$busy" = left ] && echo right || echo left); fi
   if [ -n "$busy" ] && [ "$arm" = "$busy" ]; then
     echo "[pipeline] 次の物（$mat・y $cy）は今動いている $busy 腕の物: 切り出しだけ済ませ、計画はその腕が終わってから"
     P_D=$D P_NAME=$NAME P_MAT=$mat P_CONF=$conf P_ISO=$iso P_T0=$t0 P_ARM=$arm
@@ -205,16 +257,32 @@ prep_obj() {  # prep_obj <回> <回のフォルダ> <外す所 "x,y,r;..."> <腕
   # GraspGenX は毎回違う候補を出す。細い物では上からの候補が 600 個中 1〜4 個しか残らず、1 回では立たないことが多い
   # （2026-11-23 のバーで 4 回中 1 回）。常駐の --retry-plan-args と同じく、立つまで PLAN_TRIES 回まで出し直す
   # 決めた腕で 3 回立たなければ、残り（PLAN_TRIES まで）は両腕で計算して良い方にする（同時に動かす 2 つ目の物は腕を変えない）
-  local tries=${PLAN_TRIES:-5} a2=$arm
+  local tries=${PLAN_TRIES:-5} a2=$arm zero_above=0 out above nik solved
   local tp; tp=$(now)
   for i in $(seq 1 "$tries"); do
     [ "$i" -gt 3 ] && [ -z "$force" ] && [ -z "$busy" ] && [ -z "$override" ] && a2=both  # 動いている腕のサーバーには計画を頼まない
     ts=$(now)
     local pa=("$D" --q="$Q" ${QR:+--q-right=$QR} --arm "$a2" --reinfer --no-render $PLAN_ARGS)
-    { inproc "$RESIDENT" run plan "${pa[@]}" || [ $? -ne 99 ] || GRASP_T_LAUNCH=$(now) $PLAN_PY grasp/plan.py "${pa[@]}"; } 2>&1 | grep -E "chosen|Error" || true
+    out=$({ inproc "$RESIDENT" run plan "${pa[@]}" || [ $? -ne 99 ] || GRASP_T_LAUNCH=$(now) $PLAN_PY grasp/plan.py "${pa[@]}"; } 2>&1) || true
+    echo "$out" | grep -E "chosen|Error" || true
     tev "3a plan.py (one try)" "$ts" "\"try\":$i,\"arm\":\"$a2\""
     [ -f "$D/plan.json" ] && break
-    echo "[pipeline] 計画 $i 回目（腕: $a2）: 立たなかった"
+    # 立たなかった理由で早めにあきらめる（2026-11-29 Munenori の枝から・2026-11-30 Shreyan）:
+    #   上からの候補が続けて 2 回 0 個 → 点の形で決まるので出し直しても同じ・掴む姿勢が 1 つも解けない → 届かない（両腕で 1 度だけ）
+    above=$(echo "$out" | awk 'match($0, /candidates, [0-9]+ from above/) {split(substr($0, RSTART, RLENGTH), w, " "); s += w[2]} END {print s + 0}')
+    nik=$(echo "$out" | awk '/解けた [0-9]/ {n++} END {print n + 0}')
+    solved=$(echo "$out" | awk 'match($0, /解けた [0-9]+/) {split(substr($0, RSTART, RLENGTH), w, " "); s += w[2]} END {print s + 0}')
+    echo "[pipeline] 計画 $i 回目（腕: $a2）: 立たなかった（上からの候補 $above 個・掴む姿勢が解けた $solved）"
+    if [ "$above" = 0 ]; then
+      zero_above=$((zero_above + 1))
+      [ $zero_above -ge 2 ] && { echo "[pipeline] 上からの候補が続けて 0 個: あきらめる"; break; }
+    else
+      zero_above=0
+      if [ "$nik" -gt 0 ] && [ "$solved" = 0 ]; then
+        if [ "$a2" != both ] && [ -z "$force$busy$override" ]; then echo "[pipeline] $a2 腕では届かない: 両腕で計算し直す"; a2=both
+        else echo "[pipeline] 掴む姿勢が 1 つも解けない（届かない）: あきらめる"; break; fi
+      fi
+    fi
   done
   tev "3 grasp plan (all tries)" "$tp"
   if [ ! -f "$D/plan.json" ]; then
@@ -225,17 +293,32 @@ prep_obj() {  # prep_obj <回> <回のフォルダ> <外す所 "x,y,r;..."> <腕
   step "#$k 3/4 置き先"
   tp=$(now)
   if [ $YOLOE = 1 ]; then
-    # 材質の向き（grasp/classification.py の ROUTE_OFFSET）は変えずに、届かなければ距離を 100 → 75 → 50 % と縮めて解き直す
-    # （2026-11-23: 同じ「前へ 15 cm」でも、物が手前なら届き、奥なら届かなかった）
-    for f in 1.0 0.75 0.5; do
-      to=$($PY -c "import sys;from grasp.classification import ROUTE_OFFSET as R;dx,dy=R.get(sys.argv[1],R['composite']);f=float(sys.argv[2]);print(f'{dx*f:.3f},{dy*f:.3f}')" "$mat" "$f")
+    # 材質の置き場（grasp/bins.py・決まった所）の空いている置く所から試す（2026-11-30 Shreyan。前は拾った所から材質の向きに
+    # 15〜20 cm で、置いた物が拾う範囲に残った）。この腕が置き場に届かなければ、置き場の側へ真ん中を越えた所に仮に置き、
+    # 次の回にもう片方の腕が拾って置き場へ運ぶ（ここで仮に置いた物は、もう仮に置かない）
+    rm -f "$D/relay"
+    local spots relay_ok=1 at kind
+    spots=$($PY "$REPO/grasp/bins.py" slots "$mat" "$BIN_PLACED" | sed 's/$/ bin/')
+    if near_any "$cx" "$cy" "$RELAYED"; then
+      relay_ok=0; echo "[pipeline] この物は前の回に仮に置いた物: もう仮には置かない"
+    fi
+    [ $relay_ok = 1 ] && spots="$spots"$'\n'"$($PY "$REPO/grasp/bins.py" relay "$mat" "$cx" "$cy" | sed 's/$/ relay/')"
+    while read -r at kind; do
+      [ -z "$at" ] && continue
       ts=$(now)
-      local pl=("$D" --to "$to" --no-full-retry $PLACE_ARGS)
+      local pl=("$D" --at "$at" --no-full-retry $PLACE_ARGS)
       { inproc "$RESIDENT" run place "${pl[@]}" || [ $? -ne 99 ] || GRASP_T_LAUNCH=$(now) $PLAN_PY grasp/tools/plan_place.py "${pl[@]}"; } 2>&1 \
         | grep "^\[place\]" | grep -E "from \[|no reachable" | tail -1 || true
-      tev "4a plan_place.py (one try)" "$ts" "\"scale\":$f"
-      grep -q q_place_deg "$D/plan.json" && { echo "[pipeline] 置き先: $mat → $to（ROUTE_OFFSET の $f 倍）"; break; }
-    done
+      tev "4a plan_place.py (one try)" "$ts" "\"at\":\"$at\",\"kind\":\"$kind\""
+      if grep -q q_place_deg "$D/plan.json"; then
+        if [ "$kind" = relay ]; then
+          touch "$D/relay"; echo "[pipeline] 置き先: $mat の置き場に届かない → 仮に $at（次の回にもう片方の腕が置き場へ）"
+        else
+          echo "[pipeline] 置き先: $mat の置き場の $at"
+        fi
+        break
+      fi
+    done <<< "$spots"
   else
     $PLAN_PY grasp/tools/plan_place.py "$D" $PLACE_ARGS 2>&1 | grep "^\[place\]" | tail -1 || true
   fi
@@ -252,7 +335,7 @@ prep_obj() {  # prep_obj <回> <回のフォルダ> <外す所 "x,y,r;..."> <腕
 armrun() {  # armrun <腕> <回のフォルダ> <引数...>: 常駐の腕（grasp/tools/arm_server.py）に 1 回を頼み、出力を <回>/run.log に書く。
   # 常駐が無ければ 99（呼ぶ側が今までどおり run_grasp.py を新しいプロセスで打つ）
   local side=$1 d=$2; shift 2
-  local port=5562; [ "$side" = right ] && port=5563
+  local port=$ARM_PORT_L; [ "$side" = right ] && port=$ARM_PORT_R
   $PY - "tcp://localhost:$port" "$d" "$@" > "$d/run.log" 2>&1 <<'PYEOF'
 import json, os, sys, zmq
 addr, argv = sys.argv[1], sys.argv[2:]
@@ -273,13 +356,17 @@ sys.exit(0 if not r.get("rc") else 1)
 PYEOF
 }
 
-exec_obj() {  # exec_obj <回> <回のフォルダ> <名前> <材質> <確からしさ> <孤立> <始まりの時刻> <腕>: 実機（--go）か乾式で 1 つ掴んで置く。
+exec_obj() {  # exec_obj <回> <回のフォルダ> <名前> <材質> <確からしさ> <孤立> <始まりの時刻> <腕> [<壁 1>]: 実機（--go）か乾式で 1 つ掴んで置く。
   # 結果は <回>/pipeline_result に書く（両腕を同時に動かすとき、裏のプロセスから PLACED を戻せないため）。0 = 置けた・3 = 実機で失敗
-  local k=$1 D=$2 NAME=$3 mat=$4 conf=$5 iso=$6 t0=$7 side=$8 res ts
+  local k=$1 D=$2 NAME=$3 mat=$4 conf=$5 iso=$6 t0=$7 side=$8 lane=${9:-0} res ts
+  local legacy=""  # 右腕の cuRobo に回り込みが無い機械（8 GB）では、右腕は関節の直線で近づく。Orin は GRASP_RIGHT_LEGACY_APPROACH=0
+  [ "$side" = right ] && [ "${GRASP_RIGHT_LEGACY_APPROACH:-1}" = 1 ] && legacy="--legacy-approach"
   if [ $GO = 0 ]; then
     step "#$k 4/4 乾式の確かめ（--go なし・腕は動かない）"
     ts=$(now)
-    GRASP_T_LAUNCH=$(now) $ARM_PY grasp/run_grasp.py "$D" --start="$Q" $RUN_ARGS 2>&1 | grep -E "DRY RUN|blocked|Blocked|止め|Stopping|Error" | cut -c1-200 || true
+    # 出発の姿勢はその腕の今の角度（右腕に左の休みの姿勢を渡していた・Munenori の枝で見つかった）
+    local qs=$Q; [ "$side" = right ] && [ -n "$QR" ] && qs=$QR
+    GRASP_T_LAUNCH=$(now) $ARM_PY grasp/run_grasp.py "$D" --start="$qs" $RUN_ARGS $legacy 2>&1 | grep -E "DRY RUN|blocked|Blocked|止め|Stopping|Error" | cut -c1-200 || true
     tev "5 run_grasp.py (dry)" "$ts"
     tev "round total" "$t0" "\"result\":\"dry\""
     echo "$k,$NAME,$mat,$conf,$iso,ok,ok,dry,$(el $t0)" >> "$LOG"
@@ -289,10 +376,7 @@ exec_obj() {  # exec_obj <回> <回のフォルダ> <名前> <材質> <確から
   [ -f ~/grasp_runs/STOP ] && { echo "[pipeline] STOP があるので腕を動かさない"; echo "stop" > "$D/pipeline_result"; return 3; }
   step "#$k 4/4 実機（$side 腕が動く）"
   # run_grasp.py --go は、腕を動かす前に全区間の当たりと可動域を確かめる（乾式と同じ確かめ）ので、別に乾式を打たない
-  # 右腕の cuRobo は回り込み（MotionPlanner）を作らずに立てる（8 GB の GPU に左右の MotionPlanner が載らない・2026-11-23）。
-  # 右腕は plan_grasp を使わず、関節の直線で近づく（--legacy-approach。区間ごとに当たりを確かめ、当たれば動く前に止まる）
-  local extra=""
-  [ "$side" = right ] && extra="--legacy-approach"
+  local extra=$legacy
   ts=$(now)
   local rc=0
   armrun "$side" "$D" $RUN_ARGS $extra || rc=$?
@@ -316,13 +400,17 @@ exec_obj() {  # exec_obj <回> <回のフォルダ> <名前> <材質> <確から
   echo "$k,$NAME,$mat,$conf,$iso,ok,ok,$res,$(el $t0)" >> "$LOG"
   tev "round total" "$t0" "\"result\":\"$res\",\"arm\":\"$side\""
   echo "[pipeline] #$k $side 腕: $res（$(el $t0) 秒）"
-  if [ $res = placed ]; then
-    echo "placed $($PY -c "import json,sys;p=json.load(open(sys.argv[1]));print('%.3f,%.3f'%tuple(p['place_target_xy']))" "$D/plan.json")" > "$D/pipeline_result"
+  if [ $res = placed ]; then  # 2 つ目の語: bin（置き場）か relay（仮に置いた）
+    echo "placed $($PY -c "import json,sys;p=json.load(open(sys.argv[1]));print('%.3f,%.3f'%tuple(p['place_target_xy']))" "$D/plan.json") $([ -f "$D/relay" ] && echo relay || echo bin)" > "$D/pipeline_result"
     return 0
   fi
-  if [ $res = nomove ] || [ $res = missed ]; then
+  if [ $res = nomove ] && [ "$lane" = 1 ]; then  # 壁を入れて動く前に止まった: 外さずに、次は壁なし（1 本だけ）でやり直す
+    echo "[pipeline] #$k $side 腕: 壁の内側では動けなかった。次の回に壁なし（もう片方の腕を止めて）でやり直す"
+    echo "nomove_lane" > "$D/pipeline_result"
+    return 2
+  fi
+  if [ $res = nomove ] || [ $res = missed ]; then  # 外すのは呼ぶ側の record_result（裏のプロセスからは SKIPPED を戻せない）
     echo "$res" > "$D/pipeline_result"
-    skip_here "$D"
     return 2
   fi
   echo "error" > "$D/pipeline_result"
@@ -343,6 +431,33 @@ wait_premotion() {  # wait_premotion <動いている回の pid> <回>: その�
 
 placed_xy() {  # 置けた回の置き先 "x,y"（無ければ何も出さない）
   [ -f "$1/pipeline_result" ] && awk '$1 == "placed" {print $2}' "$1/pipeline_result"
+}
+
+record_result() {  # record_result <回>: 置けた所を BIN_PLACED か RELAYED に・外す物を SKIPPED に・壁で止まった物を NOLANE に（親のプロセスで）
+  local d=$1 r xy kind
+  [ -f "$d/pipeline_result" ] || return 0
+  read -r r xy kind < "$d/pipeline_result" || true
+  case $r in
+    placed) if [ "$kind" = relay ]; then RELAYED="${RELAYED:+$RELAYED;}$xy"; else BIN_PLACED="${BIN_PLACED:+$BIN_PLACED;}$xy"; fi;;
+    nomove|missed) echo "[pipeline] $(basename "$d"): $r（動く前に止まった・掴めなかった）。この物を外して次へ"; skip_here "$d";;
+    nomove_lane) local p; p=$(obj_xy "$d" | tr ' ' ','); NOLANE="${NOLANE:+$NOLANE;}$p";;
+  esac
+}
+NOLANE=""  # 壁を入れると動けなかった物の所（次は壁なしで 1 本だけ動かす）
+
+lane_for() {  # lane_for <回>: この回を壁の内側（同時に動かせる形）で動かすなら 0（grasp/dual.py の 1 つの回の確かめ）
+  [ "$DUAL" = 1 ] && [ "$GO" = 1 ] || return 1
+  local x y; read -r x y < <(obj_xy "$1")
+  near_any "$x" "$y" "$NOLANE" && return 1
+  { inproc "$RESIDENT" run dual "$1" || [ $? -ne 99 ] || $PLAN_PY grasp/dual.py "$1"; } 2>&1 | grep "^\[dual\]" || true
+  grep -q '"ok": true' "$1/dual.json" 2>/dev/null
+}
+
+set_world() {  # set_world <動かす腕> <壁 1|0>: 動かす前に、その腕のサーバーへ壁ともう片方の腕の今の角度を入れる
+  local side=$1 lane=$2 other oq
+  other=$([ "$side" = left ] && echo right || echo left)
+  oq=$(arm_q "$other")
+  world "$side" --lane "$([ "$lane" = 1 ] && echo "$LANE_GAP" || echo none)" ${oq:+--other-q "$oq"}
 }
 
 still_there() {  # still_there <物の回> <新しく撮った回>: 物の mask の中の深度が変わっていなければ 0（腕が前の物を動かしている間に用意した物の確かめ）
@@ -367,15 +482,20 @@ sys.exit(0 if ok else 1)
 PYEOF
 }
 
-one() {  # 1 回。0 = 置けた（か乾式が通った）・1 = 拾う物が無い・2 = 計画か置き先が立たない・3 = 実機で失敗
+one() {  # 1 回。0 = 置けた（か乾式が通った）・1 = 拾う物が無い・2 = 計画か置き先が立たない・3 = 実機で失敗・6 = 切り出しが落ちた
   # 2026-11-25 Shreyan（速くする）:
-  # - 腕が物を掴んで置いている間に、同じ 1 枚から次の物を選び、腕を決める。次の物が反対の腕の物なら計画と置き先まで済ませ、
-  #   grasp/dual.py の通り道の確かめを通れば、すぐに同時に動かす。通らなければ、前の腕が終わったらすぐに動かす
-  # - 次の物が同じ腕の物なら、切り出しと腕を決めるだけにして、計画はその腕が終わってから（その腕の cuRobo のサーバーの周りの物を、
-  #   動いている回の途中で入れ替えないため）
+  # - 腕が物を掴んで置いている間に、同じ 1 枚から次の物を選び、腕を決める。次の物が反対の腕の物なら計画と置き先まで済ませる
+  # - 次の物が同じ腕の物なら、切り出しと腕を決めるだけにする（その腕の cuRobo のサーバーの周りの物を、動いている回の途中で入れ替えない）
   # - 前の腕が終わったら 1 枚撮り、次の物の深度が変わっていない（前の腕が動かしていない）ときだけ、用意した物を使う
+  # 2026-11-30 Shreyan（両腕を安全に・選別を最後まで）:
+  # - 両腕を同時に動かすのは、2 つの回がどちらも壁の内側で済むとき（grasp/dual.py）だけ。そのときは両方の腕の cuRobo のサーバーに
+  #   真ん中の壁を入れる（A は動かす前に入れておき、入れられない A のときは B を同時に動かさない）。前は関節の直線の通り道だけを見ていて、
+  #   2026-11-25 に両腕が当たった
+  # - 動かす前に、もう片方の腕の今の角度をその腕のサーバーに入れる（置き場の上で待つ腕を見ていなかった）
+  # - 用意した物を使うのは、反対の腕の物で、A と違う置き場へ行き、A が仮に置いた（relay）のではないときだけ。用意した 1 枚には
+  #   A がいま置いた物が写っていないので、同じ置き場へ置くと cuRobo がその物を見ない。それ以外は確かめの 1 枚から選び直す
   local k=$1 src=$2 rc=0
-  local A_D A_NAME A_MAT A_CONF A_ISO A_T0 A_ARM
+  local A_D A_NAME A_MAT A_CONF A_ISO A_T0 A_ARM A_LANE=0
   if [ -n "$NEXT_D" ]; then
     A_D=$NEXT_D A_NAME=$NEXT_NAME A_MAT=$NEXT_MAT A_CONF=$NEXT_CONF A_ISO=$NEXT_ISO A_ARM=$NEXT_ARM; A_T0=$(now)
     NEXT_D=""
@@ -386,12 +506,16 @@ one() {  # 1 回。0 = 置けた（か乾式が通った）・1 = 拾う物が�
     LAST_FRAME=$A_D
   fi
   if [ $GO = 0 ] || [ "$OVERLAP" = 0 ]; then
-    exec_obj "$k" "$A_D" "$A_NAME" "$A_MAT" "$A_CONF" "$A_ISO" "$A_T0" "$A_ARM" || rc=$?
-    local xy; xy=$(placed_xy "$A_D"); [ -n "$xy" ] && PLACED="${PLACED:+$PLACED;}$xy"
+    [ $GO = 1 ] && set_world "$A_ARM" 0
+    exec_obj "$k" "$A_D" "$A_NAME" "$A_MAT" "$A_CONF" "$A_ISO" "$A_T0" "$A_ARM" 0 || rc=$?
+    record_result "$A_D"
     return $rc
   fi
 
-  exec_obj "$k" "$A_D" "$A_NAME" "$A_MAT" "$A_CONF" "$A_ISO" "$A_T0" "$A_ARM" & local pa=$!
+  # A を壁の内側で動かせるなら壁を入れる（B を同時に動かせるように）。壁の外へ出る A（真ん中の物・反対の置き場）は壁なしで、B は待つ
+  lane_for "$A_D" && A_LANE=1
+  set_world "$A_ARM" $A_LANE
+  exec_obj "$k" "$A_D" "$A_NAME" "$A_MAT" "$A_CONF" "$A_ISO" "$A_T0" "$A_ARM" $A_LANE & local pa=$!
   wait_premotion "$pa" "$k"
   # ---- 腕が動いている間に、いちばん新しい 1 枚（最初の回はその回の 1 枚・次からは前の腕が終わった後に撮った確かめの 1 枚）から次の物。
   # 古い 1 枚には、もう置いた物が元の所に写っているので使わない
@@ -401,22 +525,25 @@ one() {  # 1 回。0 = 置けた（か乾式が通った）・1 = 拾う物が�
   rm -rf "$REPO/grasp/runs/$BN"; mkdir -p "$REPO/grasp/runs/$BN"
   for f in color.png depth.npy intrinsics.json floor_plane.json; do [ -f "$F/$f" ] && ln "$F/$f" "$REPO/grasp/runs/$BN/$f"; done
   local ac; ac=$($PY -c "import json,sys;c=json.load(open(sys.argv[1]))['chosen']['centroid'];print('%.3f,%.3f,0.04'%tuple(c))" "$A_D/pick.json")
+  local idle=right; [ "$A_ARM" = right ] && idle=left
+  # 同時に動かすかもしれない物は、空いている腕のサーバーに壁を入れてから計画する（A が壁の内側のときだけ）
+  [ $A_LANE = 1 ] && world "$idle" --lane "$LANE_GAP"
   echo "[pipeline] #$k $A_ARM 腕が動いている間に、次の物を用意する"
   prep_obj "$k" "$REPO/grasp/runs/$BN" "$ac" "" 1 "$A_ARM" || brc=$?
   if [ $brc = 5 ] && [ "$DUAL" = 1 ]; then  # 次の物は動いている腕の物: 空いている腕で計画と置き先が立つか（切り出しは済んでいる）
-    local idle=right; [ "$A_ARM" = right ] && idle=left
     echo "[pipeline] #$k 次の物を、空いている $idle 腕で掴めるか試す（両腕を同時に使う）"
     local brc2=0; prep_obj "$k" "$REPO/grasp/runs/$BN" "" "" 1 "" 1 "$idle" || brc2=$?
     if [ $brc2 = 0 ]; then brc=0
-    else echo "[pipeline] #$k $idle 腕では立たない: $A_ARM 腕が終わってから計画する"; rm -f "$REPO/grasp/runs/$BN"/{plan.json,plan_left.json,plan_right.json}; fi
+    else echo "[pipeline] #$k $idle 腕では立たない: $A_ARM 腕が終わってから選び直す"; rm -f "$REPO/grasp/runs/$BN"/{plan.json,plan_left.json,plan_right.json}; fi
   fi
   local B_D=$P_D B_NAME=$P_NAME B_MAT=$P_MAT B_CONF=$P_CONF B_ISO=$P_ISO B_T0=$P_T0 B_ARM=$P_ARM
-  case $brc in 0) state=planned;; 5) state=perceived;; *) state="";; esac
-  if [ "$state" = planned ] && [ "$DUAL" = 1 ]; then  # 反対の腕の物: 通り道が離れていれば、すぐに同時に動かす
-    local L=$A_D R=$B_D; [ "$A_ARM" = right ] && { L=$B_D; R=$A_D; }
-    if { inproc "$RESIDENT" run dual "$L" "$R" || [ $? -ne 99 ] || $PLAN_PY grasp/dual.py "$L" "$R"; } 2>&1 | grep "^\[dual\]" \
-        && grep -q '"ok": true' "$L/dual.json"; then
-      exec_obj "$k" "$B_D" "$B_NAME" "$B_MAT" "$B_CONF" "$B_ISO" "$B_T0" "$B_ARM" & pb=$!
+  [ $brc = 0 ] && state=planned
+  if [ "$state" = planned ] && [ "$DUAL" = 1 ] && [ $A_LANE = 1 ] && kill -0 "$pa" 2>/dev/null; then
+    # 反対の腕の物: B も壁の内側で済めば、両方の腕に壁を入れたまま、すぐに同時に動かす
+    if { inproc "$RESIDENT" run dual "$A_D" "$B_D" || [ $? -ne 99 ] || $PLAN_PY grasp/dual.py "$A_D" "$B_D"; } 2>&1 | grep "^\[dual\]" \
+        && grep -q '"ok": true' "$B_D/dual.json"; then
+      world "$B_ARM" --lane "$LANE_GAP"  # もう片方の腕（A）は動いているので、角度は入れない（壁の向こうにいる）
+      exec_obj "$k" "$B_D" "$B_NAME" "$B_MAT" "$B_CONF" "$B_ISO" "$B_T0" "$B_ARM" 1 & pb=$!
       state=started
     fi
   fi
@@ -424,46 +551,40 @@ one() {  # 1 回。0 = 置けた（か乾式が通った）・1 = 拾う物が�
   local ra=0 rb=0
   wait $pa || ra=$?
   [ -n "$pb" ] && { wait $pb || rb=$?; }
-  local d xy
-  for d in "$A_D" ${pb:+"$B_D"}; do xy=$(placed_xy "$d"); [ -n "$xy" ] && PLACED="${PLACED:+$PLACED;}$xy"; done
-  for d in "$A_D" ${pb:+"$B_D"}; do  # 動く前に止まった物を外す（exec_obj は裏のプロセスなので、PLACED はここで足す）
-    if [ -f "$d/pipeline_result" ] && grep -qE "nomove|missed" "$d/pipeline_result"; then
-      echo "[pipeline] $(basename "$d"): $(cat "$d/pipeline_result")（腕は動かずに止まった・掴めなかった）。この物を外して次へ"; skip_here "$d"
-    fi
-  done
+  record_result "$A_D"; [ -n "$pb" ] && record_result "$B_D"
+  if [ $A_LANE = 1 ]; then world left --lane none; world right --lane none; fi
   [ $ra = 3 ] || [ $rb = 3 ] && return 3
   local ret=0; [ $ra = 2 ] && ret=2
   [ "$state" = started ] && return $ret
-  # ---- 用意した物を次の回にすぐ使う前に、1 枚撮って動いていないかを確かめる
-  if [ -n "$state" ]; then
-    ts=$(now)
-    local V; V=$(capture); NEXT_FRAME=$V; LAST_FRAME=$V
-    if still_there "$B_D" "$V"; then
-      if [ "$state" = perceived ]; then  # 同じ腕の物: その腕が終わったので計画と置き先
-        local ql qr; ql=$(arm_q left); qr=$(arm_q right); [ -n "$ql" ] && Q=$ql; [ -n "$qr" ] && QR=$qr
-        if prep_obj "$k" "$B_D" "" "" 1 "" 1; then state=planned
-          B_D=$P_D B_NAME=$P_NAME B_MAT=$P_MAT B_CONF=$P_CONF B_ISO=$P_ISO B_ARM=$P_ARM
-        else state=""; fi
-      fi
-      if [ "$state" = planned ]; then
-        NEXT_D=$B_D NEXT_NAME=$B_NAME NEXT_MAT=$B_MAT NEXT_CONF=$B_CONF NEXT_ISO=$B_ISO NEXT_ARM=$B_ARM; NEXT_FRAME=""
-      fi
+  # ---- 用意した物（反対の腕・計画済み）を次の回にすぐ使えるか
+  if [ "$state" = planned ]; then
+    if grep -q " relay$" "$A_D/pipeline_result" 2>/dev/null; then
+      echo "[pipeline] #$k A は仮に置いた（拾う範囲の中）: 用意した物は使わず、確かめの 1 枚から選び直す"; state=""
+    elif [ "$B_MAT" = "$A_MAT" ]; then
+      echo "[pipeline] #$k 用意した物は A と同じ置き場（$B_MAT）: いま置いた物を障害物に入れるため、確かめの 1 枚から選び直す"; state=""
     fi
-    tev "8 check + finish the prepared next object" "$ts" "\"ready\":$([ -n "$NEXT_D" ] && echo true || echo false)"
   fi
+  ts=$(now)
+  local V; V=$(capture); NEXT_FRAME=$V; LAST_FRAME=$V
+  if [ "$state" = planned ] && still_there "$B_D" "$V"; then
+    NEXT_D=$B_D NEXT_NAME=$B_NAME NEXT_MAT=$B_MAT NEXT_CONF=$B_CONF NEXT_ISO=$B_ISO NEXT_ARM=$B_ARM; NEXT_FRAME=""
+  fi
+  tev "8 check + finish the prepared next object" "$ts" "\"ready\":$([ -n "$NEXT_D" ] && echo true || echo false)"
   return $ret
 }
 
-# 腕の cuRobo のサーバー（左 5558・右 5559）: 立っていなければ立て、回が全部終わったら自分で止める（2026-11-23 Shreyan）
+LOGDIR=${GRASP_LOG_DIR:-$HOME/grasp_runs/logs}  # 常駐のログ（Orin は別の所: 同じ機械の Munenori の常駐のログを上書きしない）
+# 腕の cuRobo のサーバー（左 5558・右 5559・Orin は 5568・5569）: 立っていなければ立てる（2026-11-23 Shreyan）
 srv() {  # $1 = left|right
-  local port=5558 args="" log=$HOME/grasp_runs/logs/server_curobo_$1.log
-  [ "$1" = right ] && port=5559 args="--arm right"  # 2026-11-25 Shreyan: 右腕も回り込みを作る（graph planner を温めずに立てると 8 GB に左右が載る）
+  local port=$CU_PORT_L args="" log=$LOGDIR/server_curobo_$1.log
+  [ "$1" = right ] && port=$CU_PORT_R args="--arm right"  # 2026-11-25 Shreyan: 右腕も回り込みを作る（graph planner を温めずに立てると 8 GB に左右が載る）
   ss -ltn | grep -q ":$port " && return 0
-  mkdir -p "$HOME/grasp_runs/logs"
+  mkdir -p "$LOGDIR"
   local tsrv; tsrv=$(now)
-  echo "[pipeline] cuRobo（$1）を立てる"
-  GRASP_CUROBO_IK_BATCH=8 GRASP_CUROBO_WARM_GRAPH=0 setsid nohup "$HOME/work/curobo/.venv/bin/python" grasp/curobo/server.py $args > "$log" 2>&1 < /dev/null &
-  for _ in $(seq 1 120); do ss -ltn | grep -q ":$port " && { tev "0 start cuRobo server ($1)" "$tsrv"; return 0; }; sleep 1; done
+  echo "[pipeline] cuRobo（$1・:$port）を立てる（1〜2 分）"
+  # GRASP_CUROBO_WARM_GRAPH: 8 GB の GPU は 0（graph planner を温めない）・Orin は 1。GRASP_CUROBO_GRASP_ATTEMPTS は env のまま渡る
+  GRASP_CUROBO_IK_BATCH=8 GRASP_CUROBO_WARM_GRAPH=${GRASP_CUROBO_WARM_GRAPH:-0} setsid nohup "$HOME/work/curobo/.venv/bin/python" grasp/curobo/server.py $args --port "$port" > "$log" 2>&1 < /dev/null &
+  for _ in $(seq 1 240); do ss -ltn | grep -q ":$port " && { tev "0 start cuRobo server ($1)" "$tsrv"; return 0; }; sleep 1; done
   echo "[pipeline] cuRobo（$1）が立たない: $log" >&2; return 1
 }
 stale_restart() {  # stale_restart <port>: その口の常駐が、grasp/・ik/ の .py を最後に直したより前に立っていれば止める（次の *_srv が立て直す）。
@@ -479,19 +600,29 @@ stale_restart() {  # stale_restart <port>: その口の常駐が、grasp/・ik/ 
   kill -TERM "$pid" 2>/dev/null || true
   for _ in $(seq 1 50); do ss -ltn | grep -q ":$1 " || return 0; sleep 0.2; done
 }
+cam_shared_up() {  # GRASP_CAM_SHARED の常駐（胸のカメラを持っている別のプロセス）が返事をするか
+  [ -n "${GRASP_CAM_SHARED:-}" ] && ss -ltn | grep -q ":${GRASP_CAM_SHARED##*:} " && $PY - "$GRASP_CAM_SHARED" 2>/dev/null <<'PYEOF'
+import sys, zmq
+s = zmq.Context.instance().socket(zmq.REQ); s.setsockopt(zmq.LINGER, 0); s.setsockopt(zmq.RCVTIMEO, 2000)
+s.connect(sys.argv[1]); s.send_json({"op": "ping"}); s.recv_json()
+PYEOF
+}
 resident_srv() {  # 計画の常駐（胸のカメラ・計画・置き先・:5560）: 立っていなければ立てる
+  # 胸のカメラをほかの常駐（GRASP_CAM_SHARED）が持っていれば、撮るのはそこに頼み、計画の常駐はカメラを開かない（2026-11-30 Shreyan）
+  local nocam=""
+  if cam_shared_up; then CAMSRV=$GRASP_CAM_SHARED; nocam="--no-camera"; echo "[pipeline] 胸のカメラは $GRASP_CAM_SHARED の常駐が持っている: 撮るのはそこに頼む"; fi
   ss -ltn | grep -q ":${RESIDENT##*:} " && return 0
-  local t0 log=$HOME/grasp_runs/logs/server_camera.log; t0=$(now)
-  mkdir -p "$HOME/grasp_runs/logs"
-  echo "[pipeline] 計画の常駐（胸のカメラ）を立てる"
-  setsid nohup $PLAN_PY grasp/tools/resident_plan.py --serve "tcp://*:${RESIDENT##*:}" > "$log" 2>&1 < /dev/null &
+  local t0 log=$LOGDIR/server_camera.log; t0=$(now)
+  mkdir -p "$LOGDIR"
+  echo "[pipeline] 計画の常駐（${nocam:-胸のカメラ・}計画・置き先）を立てる"
+  setsid nohup $PLAN_PY grasp/tools/resident_plan.py --serve "tcp://*:${RESIDENT##*:}" $nocam > "$log" 2>&1 < /dev/null &
   for _ in $(seq 1 120); do grep -q "で待つ" "$log" 2>/dev/null && { tev "0 start planning resident" "$t0"; return 0; }; sleep 0.5; done
   echo "[pipeline] 計画の常駐が立たない（$log）" >&2
 }
 recog_srv() {  # 切り出しと材質の常駐（:5561）: 立っていなければ立てる。読み込みに約 15 秒。終わっても止めない（次の回も読み込まずに済む）
   ss -ltn | grep -q ":${RECOG##*:} " && return 0
-  local t0 log=$HOME/grasp_runs/logs/server_recog.log; t0=$(now)
-  mkdir -p "$HOME/grasp_runs/logs"
+  local t0 log=$LOGDIR/server_recog.log; t0=$(now)
+  mkdir -p "$LOGDIR"
   echo "[pipeline] 切り出しと材質の常駐（YOLOE・SigLIP2）を立てる"
   # SigLIP2 は CPU（2026-11-25 Shreyan: 左右の cuRobo が回り込みを作ると 8 GB の GPU が足りなくなった。CPU で 1 物 1.5 秒・同じ答え）
   GRASP_SIGLIP_DEVICE=${GRASP_SIGLIP_DEVICE:-cpu} setsid nohup $PY grasp/tools/recog_server.py --bind "tcp://*:${RECOG##*:}" > "$log" 2>&1 < /dev/null &
@@ -499,18 +630,18 @@ recog_srv() {  # 切り出しと材質の常駐（:5561）: 立っていなけ�
   echo "[pipeline] 切り出しの常駐が立たない（$log）。回ごとに thor_snap.py を起動する" >&2
 }
 arm_srv() {  # arm_srv left|right: 常駐の腕（grasp/tools/arm_server.py・左 5562・右 5563）を立てる。回の間も腕をつないだまま支える
-  local side=$1 port=5562 t0 log
-  [ "$side" = right ] && port=5563
+  local side=$1 port=$ARM_PORT_L t0 log
+  [ "$side" = right ] && port=$ARM_PORT_R
   [ "$side" = right ] && [ -z "${GRASP_CAN_PORT_RIGHT:-}" ] && return 0
   ss -ltn | grep -q ":$port " && return 0
-  t0=$(now); log=$HOME/grasp_runs/logs/server_arm_$side.log
+  t0=$(now); log=$LOGDIR/server_arm_$side.log
   echo "[pipeline] 常駐の腕（$side）を立てる"
-  setsid nohup $ARM_PY grasp/tools/arm_server.py --arm "$side" > "$log" 2>&1 < /dev/null &
+  setsid nohup $ARM_PY grasp/tools/arm_server.py --arm "$side" --bind "tcp://*:$port" > "$log" 2>&1 < /dev/null &
   for _ in $(seq 1 60); do grep -q "で待つ" "$log" 2>/dev/null && { tev "0 start arm server ($side)" "$t0"; return 0; }; sleep 0.5; done
   echo "[pipeline] 常駐の腕（$side）が立たない（$log）。この腕は回ごとに run_grasp.py を起動する" >&2
 }
 arm_q() {  # arm_q left|right: 常駐の腕の今の角度 "j1,...,j7"（常駐が無い・返事が途切れていれば何も出さない）
-  local port=5562; [ "$1" = right ] && port=5563
+  local port=$ARM_PORT_L; [ "$1" = right ] && port=$ARM_PORT_R
   $PY - "tcp://localhost:$port" 2>/dev/null <<'PYEOF' || true
 import sys, zmq
 s = zmq.Context.instance().socket(zmq.REQ); s.setsockopt(zmq.LINGER, 0); s.setsockopt(zmq.RCVTIMEO, 3000)
@@ -523,7 +654,7 @@ PYEOF
 }
 arm_quit() {  # 常駐の腕を休みの姿勢へ戻して脱力し、止める（cuRobo のサーバーを止める前に・戻る直線の確かめに使う）
   local port
-  for port in 5562 5563; do
+  for port in $ARM_PORT_L $ARM_PORT_R; do
     ss -ltn | grep -q ":$port " || continue
     echo "[pipeline] 常駐の腕（:$port）を休みの姿勢へ戻して止める: $($PY - "tcp://localhost:$port" 2>&1 <<'PYEOF'
 import sys, zmq
@@ -536,16 +667,16 @@ PYEOF
 arm_int() {  # Ctrl-C: 常駐の腕にも SIGINT を送る（回の途中なら run_grasp.py の止め方で元の姿勢へ戻る・待っていれば休みの姿勢へ戻る）
   echo "[pipeline] Ctrl-C: 常駐の腕にも止めを送る"
   local p
-  for p in $(ss -ltnp 2>/dev/null | grep -E ':(5562|5563) ' | grep -oE 'pid=[0-9]+' | cut -d= -f2 | sort -u); do kill -INT "$p" 2>/dev/null || true; done
+  for p in $(ss -ltnp 2>/dev/null | grep -E ":($ARM_PORT_L|$ARM_PORT_R) " | grep -oE 'pid=[0-9]+' | cut -d= -f2 | sort -u); do kill -INT "$p" 2>/dev/null || true; done
   exit 130
 }
 stop_srv() {  # 5558・5559 を持っているプロセスだけを止める（名前で探すと自分の行に当たる）
   local p
-  for p in $(ss -ltnp 2>/dev/null | grep -E ':(5558|5559) ' | grep -oE 'pid=[0-9]+' | cut -d= -f2 | sort -u); do kill -TERM "$p"; done
+  for p in $(ss -ltnp 2>/dev/null | grep -E ":($CU_PORT_L|$CU_PORT_R) " | grep -oE 'pid=[0-9]+' | cut -d= -f2 | sort -u); do kill -TERM "$p"; done
   echo "[pipeline] cuRobo のサーバーを止めた"
 }
 zreq() {  # 計画の常駐（カメラ）に json を 1 つ送り、返事を出す
-  $PY - "$RESIDENT" "$1" <<'PYEOF'
+  $PY - "$CAMSRV" "$1" <<'PYEOF'
 import sys, json, zmq
 s = zmq.Context.instance().socket(zmq.REQ); s.setsockopt(zmq.RCVTIMEO, 20000); s.setsockopt(zmq.LINGER, 0)
 s.connect(sys.argv[1]); s.send_json(json.loads(sys.argv[2])); print(json.dumps(s.recv_json(), ensure_ascii=False))
@@ -557,12 +688,16 @@ finish() {
   [ -n "${T0:-}" ] && tev "whole run" "$T0"
   python3 "$REPO/grasp/tools/timing_report.py" "$GRASP_TIMING_LOG" 2>/dev/null || true
   [ -n "$VIDEO" ] && echo "[pipeline] 録画: $(zreq '{"op":"record_stop"}' 2>/dev/null)"
+  # 壁を外してから腕を休みの姿勢へ戻す（壁は同時に動かす回だけの物）
+  if ss -ltn | grep -q ":$CU_PORT_L "; then world left --lane none; fi
+  if ss -ltn | grep -q ":$CU_PORT_R "; then world right --lane none; fi
   [ $GO = 1 ] && arm_quit
-  [ $GO = 1 ] && stop_srv
+  # cuRobo のサーバーを止めるか（8 GB の GPU では止める・Orin は GRASP_STOP_CUROBO=0 で立てたままにして次の実行の 1〜2 分を省く）
+  [ $GO = 1 ] && [ "${GRASP_STOP_CUROBO:-1}" = 1 ] && stop_srv
   return 0
 }
 # 常駐がコードを直す前に立っていれば立て直す・計画の常駐が無ければ立てる（録画はこの常駐が持つので、録画を始める前に）
-for p in "${RESIDENT##*:}" "${RECOG##*:}" 5558 5559; do stale_restart "$p"; done
+for p in "${RESIDENT##*:}" "${RECOG##*:}" $CU_PORT_L $CU_PORT_R; do stale_restart "$p"; done
 resident_srv
 # --record: 胸のカメラ（計画の常駐が持っている）で、回の全部を grasp/runs/pipeline_<日時>.mp4 に録る（2026-11-23 Shreyan）
 if [ $RECORD = 1 ]; then
@@ -571,11 +706,15 @@ if [ $RECORD = 1 ]; then
     || { echo "[pipeline] 録画を始められない（計画の常駐 $RESIDENT が要る）" >&2; VIDEO=""; }
 fi
 [ $YOLOE = 1 ] && recog_srv
-if [ $GO = 1 ]; then srv left; srv right; arm_srv left; arm_srv right; fi
+# cuRobo は乾式でも要る（計画が当たりを見る）。置き場の env が GRASP_CUROBO を書いていれば立てる
+[ -n "${GRASP_CUROBO:-}" ] && srv left
+[ -n "${GRASP_CUROBO_RIGHT:-}" ] && srv right
+if [ $GO = 1 ]; then arm_srv left; arm_srv right; fi
 trap finish EXIT
 trap arm_int INT
-T0=$(date +%s.%N); fails=0; PLACED=""
-echo "[pipeline] 最大 $N 回・物が無くなる（拾える物が残らない）か、続けて 3 回掴めない／置けないか、STOP で終わる"
+T0=$(date +%s.%N); fails=0
+MAX_FAILS=${MAX_FAILS:-6}  # 続けて掴めない・置けない回の上限（失敗した物は外して次へ進むので、前の 3 では物が残ったまま止まった）
+echo "[pipeline] 最大 $N 回・物が無くなる（拾える物が残らない）か、続けて $MAX_FAILS 回掴めない／置けないか、STOP で終わる"
 for k in $(seq 1 "$N"); do
   [ -f ~/grasp_runs/STOP ] && { echo "[pipeline] STOP"; break; }
   export GRASP_TIMING_ROUND=$k
@@ -588,10 +727,19 @@ for k in $(seq 1 "$N"); do
   else src=$([ $LIVE = 1 ] && capture || echo "$CAP"); fi
   rc=0; one "$k" "$src" || rc=$?
   case $rc in
-    1) echo "[pipeline] 拾う物が無い: 終わる"; break;;
+    1)
+      if [ -n "$SKIPPED" ] && [ $SWEPT = 0 ]; then  # 前に掴めなかった物だけが残る: 1 度だけ外したのを戻してやり直す（物が動いたかもしれない）
+        SWEPT=1; SKIPPED=""; fails=0; NEXT_D=""
+        echo "[pipeline] 拾う物が無い。前に掴めなかった物を、1 度だけもう一度試す"; continue
+      fi
+      echo "[pipeline] 拾う物が無い: 終わる"
+      [ -n "${LAST_SNAP_DROPS:-}" ] && echo "[pipeline] 注意: 最後の 1 枚で切り出しが外した物がある（$LAST_SNAP_DROPS）。画面の縁や床に近い物が机に残っていないか見る"
+      break;;
     3) echo "[pipeline] 実機で失敗: 止める（$src/run.log）"; break;;
-    2) fails=$((fails+1)); [ $fails -ge 3 ] && { echo "[pipeline] 続けて 3 回、掴めないか置けない: 止める"; break; };;
+    6) echo "[pipeline] 切り出しが 2 回とも落ちた（物が無いのではない）: 止める。$LOGDIR/server_recog.log を見る"; break;;
+    2) fails=$((fails+1)); [ $fails -ge $MAX_FAILS ] && { echo "[pipeline] 続けて $MAX_FAILS 回、掴めないか置けない: 止める"; break; };;
     0) fails=0;;
   esac
 done
 echo; column -s, -t "$LOG"; echo "[pipeline] 合計 $(el $T0) 秒・記録 $LOG"
+if [ -n "$SKIPPED" ]; then echo "[pipeline] 掴めずに残した物の所（腕の付け根の座標 x,y）: $SKIPPED"; fi

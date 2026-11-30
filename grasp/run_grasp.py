@@ -159,6 +159,10 @@ def main(argv=None, *, robot=None, plan_wait=None, t_trigger=None) -> int:
     ap.add_argument("--open-during-approach", action="store_true",
                     help="爪を開くのを raise で止まって待たず、raise → pregrasp の動きの間に開く（2026-11-25 Shreyan・速くする: 開くだけで約 2.6 秒）。"
                          "cuRobo の近づく軌道は爪を開いた形で当たりを見ているので、開きかけの爪はその内側に収まる")
+    ap.add_argument("--smooth-chain", action="store_true",
+                    help="段のつなぎを滑らかに（2026-11-29 Munenori）: 回り込みの経由点を止まらずに 1 本の軌道でたどる"
+                         "（経由点の間は今までどおり関節の直線＝確かめた経路のまま・補正は終点だけ）。cuRobo の細かい軌道を"
+                         "たどった後、終点で合っていれば同じ所へ 0.5 秒かけて動かし直さない（ずれていれば今までどおり補正する）")
     ap.add_argument("--near-dps", type=float, default=6.0, help="joint speed near the object/floor: approach, close, put down, release [deg/s]")
     ap.add_argument("--hold-home", action="store_true",
                     help="end every trial at --home and keep torque ON (disconnect without disabling torque); "
@@ -729,10 +733,13 @@ def main(argv=None, *, robot=None, plan_wait=None, t_trigger=None) -> int:
     def rec(phase):
         o = robot.get_observation(); w.writerow([f"{time.time():.3f}", phase] + [f"{o[f'{j}.pos']:.2f}" for j in J] + [f"{o['gripper.pos']:.2f}"])
 
-    def go(q, speed, g, phase, correct=True):
+    def go(q, speed, g, phase, correct=True, settle=True):
+        """q へ動かして位置を補正する。settle=False は動かさずに補正だけ（軌道をたどり終えた後・--smooth-chain）。"""
         goal = {j: float(q[i]) for i, j in enumerate(J)}; goal["gripper"] = float(g)
         t_go = time.monotonic()  # 区間ごとの時間の内訳（2026-11-23: wrist servo の 1 段が 8 秒かかった理由を見る）
-        if a.smooth:  # 出だしと終わりをなだらかに（grasp/motion.py・2026-11-22）。一番速い所が speed になる
+        if not settle:
+            pass
+        elif a.smooth:  # 出だしと終わりをなだらかに（grasp/motion.py・2026-11-22）。一番速い所が speed になる
             smooth_move_to_position(robot.bus, goal, speed, torque_ff_fn=grav)
         else:
             soft_move_to_position(robot.bus, goal, torque_ff_fn=grav, max_speed_dps=speed)
@@ -817,6 +824,23 @@ def main(argv=None, *, robot=None, plan_wait=None, t_trigger=None) -> int:
                     break
             if q_up is None:
                 q_up = list(carry)  # 真上の姿勢が解けない: 今までの運ぶ姿勢（置く姿勢の上）
+            # 2026-11-29 Munenori: 真上へは手先の直線（高さを 1 cm ずつ・前の姿勢から IK で解き、止まらずにたどる）で上げる。
+            # 置く姿勢と上の姿勢を関節の直線で結ぶと、構えが違う（j4・j7 が 20° 以上変わる）ときに爪の先が横へ振れる。
+            # 2026-11-29 右腕で置いた木材の上の縁を開いた爪が掠って倒した（記録の角度で計算して横の振れ 17.5 mm・
+            # 手先の直線なら 0.1 mm）。解けなければ今までどおり関節の直線
+            up_line = None
+            if dz is not None:
+                M0 = ik.fk(np.deg2rad(q_put)); n_up = max(8, int(np.ceil(dz / 0.01)))
+                line, prev = [list(q_put)], np.deg2rad(q_put)
+                for f in np.linspace(0.0, 1.0, n_up + 1)[1:]:
+                    q, ok, _, _ = ik.solve(pin.SE3(M0.rotation, M0.translation + np.array([0.0, 0.0, dz * f])), prev,
+                                           position_only=False, max_iter=300)
+                    if not ok or not ik.within_limits(q) or np.max(np.abs(np.rad2deg(q - prev))) > 15.0:
+                        line = None
+                        break
+                    line.append(list(np.rad2deg(q))); prev = q
+                if line is not None:
+                    up_line = Dense(line); q_up = line[-1]
             check(q_put, q_up, "置いた後に真上へ", allow_low=True, quiet=True)
             boxes = list(tgt["seen"]) + ([placed] if placed else []) + surface_boxes()
             how = ""
@@ -841,9 +865,10 @@ def main(argv=None, *, robot=None, plan_wait=None, t_trigger=None) -> int:
             finally:
                 if CUROBO is not None and boxes:
                     CUROBO.set_obstacle_boxes(list(tgt["seen"]))
-            print(f"[run] 置いた後の戻り: 真上へ {('—' if dz is None else f'{dz * 100:.1f} cm')}（要る量 {dz_need * 100:.1f} cm・"
+            print(f"[run] 置いた後の戻り: 真上へ {('—' if dz is None else f'{dz * 100:.1f} cm')}"
+                  f"（{f'手先の直線 {len(up_line) - 1} 段' if up_line else '関節の直線'}・要る量 {dz_need * 100:.1f} cm・"
                   f"物の上端 {'不明' if not placed else f'{top:.3f}'}）・{how}", flush=True)
-            return {"q_up": q_up, "route": rt}
+            return {"q_up": q_up, "route": rt, "up_line": up_line}
         except BaseException as e:  # noqa: BLE001  表のスレッドで受ける
             return {"err": e}
 
@@ -895,7 +920,17 @@ def main(argv=None, *, robot=None, plan_wait=None, t_trigger=None) -> int:
             _t = time.time()
             follow_path(robot.bus, J, path, speed, gripper_deg=g, torque_ff_fn=grav)
             _TIMING.event("arm/follow dense path", _t, time.time(), phase=phase, points=len(path), speed_dps=speed)
-            go(path[-1], speed, g, phase)
+            go(path[-1], speed, g, phase, settle=not a.smooth_chain)
+            return
+        # 回り込みの経由点: 今の姿勢から 1 本の軌道にして止まらずにたどる（2026-11-29 Munenori の枝の --smooth-chain）
+        if a.smooth_chain and len(path) > 1:
+            from grasp.motion import follow_path
+            _t = time.time()
+            o = robot.get_observation()
+            pts = [[float(o[f"{j}.pos"]) for j in J]] + [list(map(float, q)) for q in path]
+            follow_path(robot.bus, J, pts, speed, gripper_deg=g, torque_ff_fn=grav)
+            _TIMING.event("arm/follow via chain", _t, time.time(), phase=phase, points=len(pts), speed_dps=speed)
+            go(path[-1], speed, g, phase, settle=False)
             return
         for k, q in enumerate(path):
             last = k == len(path) - 1
@@ -1201,7 +1236,11 @@ def main(argv=None, *, robot=None, plan_wait=None, t_trigger=None) -> int:
                 th_ret.join()
                 if "err" in ret:
                     raise ret["err"]
-                go(ret["q_up"], PR, G_OPEN, "up from the new spot")
+                # 置いた後は手先の直線で真上へ（2026-11-29 Munenori の枝から: 関節の直線だと開いた爪が横へ 17.5 mm 振れ、置いた木材を倒した）
+                if ret.get("up_line"):
+                    go_route(ret["up_line"], PR, G_OPEN, "up from the new spot")
+                else:
+                    go(ret["q_up"], PR, G_OPEN, "up from the new spot")
                 if a.hover:  # 置いた所の上で止まり、次の物へはここから行く（休みの姿勢の上まで戻らない・2026-11-25 Shreyan）
                     print("[run] --hover: 置いた所の上で止まる（次の回はここから始める）", flush=True)
                 else:

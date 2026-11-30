@@ -343,28 +343,46 @@ def pick_target(a, img, depth, K, tbc, d):
         print(f"[snap] yoloe: 床の面（RANSAC）の上の平らな領域として外した mask {n_plane} 個", flush=True)
     # 2026-11-23 Shreyan: 旧い切り出しと同じく、腕の届く範囲（--band）の外と、ロボット自身の腕・爪（--self-q）を候補から外す。
     # 外さないと、胸のカメラに写った自分のグリッパー（机から 13 cm）が「積みのいちばん上」として選ばれた
+    # 拾わない物（届く範囲の外・置き場の箱の中・置いた所）も、腕が当たってはいけない物なので障害物として残す（object_ex_*.npy・
+    # plan.py --obstacle-objects が箱にする）。2026-11-30 Shreyan: 前は捨てていたので、置き場に置いた物が cuRobo に見えず、
+    # 次の物をその上へ置きに行けた
+    not_picked = []
+    for f in glob.glob(os.path.join(d, "object_ex_*.npy")):
+        os.remove(f)
     if cands and a.band != "none":
         x0, x1, y0, y1 = map(float, a.band.split(","))
-        cands = [c for c in cands if x0 < c["centroid"][0] < x1 and y0 < c["centroid"][1] < y1]
+        inb = [x0 < c["centroid"][0] < x1 and y0 < c["centroid"][1] < y1 for c in cands]
+        not_picked += [c for c, k in zip(cands, inb) if not k]
+        cands = [c for c, k in zip(cands, inb) if k]
     if cands and a.exclude_xy:  # 2026-11-23 Shreyan: この回までに置いた所（run_pipeline.sh --n）。置いた物を拾い直さない
         # "x,y" は --exclude-r、"x,y,r" はその半径（拾えなかった物は 3 cm だけ外す。10 cm だと隣の物まで外れた）
         ex = [[float(v) for v in xy.split(",")] for xy in a.exclude_xy.split(";") if xy.strip()]
         done_xy = np.array([e[:2] for e in ex]); rad = np.array([e[2] if len(e) > 2 else a.exclude_r for e in ex])
         before = len(cands)
-        cands = [c for c in cands if np.all(np.linalg.norm(done_xy - c["centroid"], axis=1) > rad)]
+        keep = [bool(np.all(np.linalg.norm(done_xy - c["centroid"], axis=1) > rad)) for c in cands]
+        not_picked += [c for c, k in zip(cands, keep) if not k]
+        cands = [c for c, k in zip(cands, keep) if k]
         if len(cands) < before:
-            print(f"[snap] yoloe: 置いた所にある候補 {before - len(cands)} 個を外した", flush=True)
+            print(f"[snap] yoloe: 置いた所・置き場・拾えなかった所にある候補 {before - len(cands)} 個を外した（障害物としては残す）", flush=True)
     segs = getattr(a, "_self_segs", None)
-    if cands and segs:
+
+    def not_arm(c):  # ロボット自身の腕・爪（--self-q の線から --self-drop 以内に点の半分より多く）でない
+        if not segs:
+            return True
         r = a.self_drop if a.self_drop > 0 else a.self_r
-        keep = []
-        for c in cands:
-            dmin = np.full(len(c["pb"]), np.inf)
-            for p0, p1 in segs:
-                sg = p1 - p0; t = np.clip(((c["pb"] - p0) @ sg) / max(sg @ sg, 1e-9), 0, 1)
-                dmin = np.minimum(dmin, np.linalg.norm(c["pb"] - (p0 + t[:, None] * sg), axis=1))
-            if np.mean(dmin <= r) <= 0.5:
-                keep.append(c)
+        dmin = np.full(len(c["pb"]), np.inf)
+        for p0, p1 in segs:
+            sg = p1 - p0; t = np.clip(((c["pb"] - p0) @ sg) / max(sg @ sg, 1e-9), 0, 1)
+            dmin = np.minimum(dmin, np.linalg.norm(c["pb"] - (p0 + t[:, None] * sg), axis=1))
+        return np.mean(dmin <= r) <= 0.5
+    # 拾わない物は、腕の届く所（付け根から 60 cm 以内）で腕自身でない物だけ、近い順に 8 個まで（cuRobo の箱の枠 40 個に収める）。
+    # 腕自身を入れると、置き場の上で待っている腕（--hover）がその腕の計画の障害物になる
+    not_picked = sorted([c for c in not_picked if np.linalg.norm(c["centroid"]) < 0.60 and not_arm(c)],
+                        key=lambda c: np.linalg.norm(c["centroid"]))[:8]
+    for i, c in enumerate(not_picked):
+        np.save(os.path.join(d, f"object_ex_{i}.npy"), c["pts"].astype(np.float32))
+    if cands and segs:
+        keep = [c for c in cands if not_arm(c)]
         if len(keep) < len(cands):
             print(f"[snap] yoloe: 腕・爪として外した候補 {len(cands) - len(keep)} 個", flush=True)
         cands = keep
@@ -417,8 +435,11 @@ def pick_target(a, img, depth, K, tbc, d):
               default=lambda o: o.tolist() if isinstance(o, np.ndarray) else (o.item() if isinstance(o, np.generic) else str(o)))
     for f in glob.glob(os.path.join(d, "object_alt_*.npy")):
         os.remove(f)
-    for i, c in enumerate([c for c in cands if c is not best][:4]):
-        np.save(os.path.join(d, f"object_alt_{i}.npy"), c["pts"].astype(np.float32))
+    # ほかの候補は障害物（plan.py --obstacle-objects）。2026-11-30 Shreyan: 前は 4 個までで、机に物が 6 個以上あると 5 個目からは
+    # cuRobo に見えなかった。拾う物に近い順に 12 個まで（object_ex_* の 8 個と合わせて cuRobo の箱の枠 40 個に収める）
+    others = sorted([c for c in cands if c is not best], key=lambda c: np.linalg.norm(c["centroid"] - best["centroid"]))
+    for i, c in enumerate(others[:12]):
+        np.save(os.path.join(d, f"object_alt_{i:02d}.npy"), c["pts"].astype(np.float32))
 
     timing.event("snap/save pick outputs", _t_save, time.time())
     ext = best["pts"].max(0) - best["pts"].min(0)
