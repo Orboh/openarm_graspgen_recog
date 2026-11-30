@@ -57,7 +57,8 @@ def load_world(path: Optional[str] = None, floor_z: Optional[float] = None) -> D
     path = path or os.environ.get("GRASP_WORLD_YML")
     w = yaml.safe_load(open(path)) if path else {}
     w = w or {}
-    cubs = [dict(name=n, dims=[float(v) for v in c["dims"]], pose=[float(v) for v in c["pose"]])
+    cubs = [dict(name=n, dims=[float(v) for v in c["dims"]], pose=[float(v) for v in c["pose"]],
+                 **({"ignore_links": list(c["ignore_links"])} if c.get("ignore_links") else {}))
             for n, c in (w.get("cuboid") or {}).items()]
     meshes = [dict(name=n, file=os.path.join(REPO, c["file"]), scale=float(c.get("scale", 1.0)),
                    pose=[float(v) for v in c.get("pose", [0, 0, 0, 1, 0, 0, 0])], ignore_links=list(c.get("ignore_links", [])))
@@ -169,7 +170,13 @@ def obstacle_distances(S: np.ndarray, world: Dict, meshes: Optional[List[MeshDis
                        sphere_links: Optional[List[str]] = None) -> Dict[str, np.ndarray]:
     """周りの物ごとに、球（(..., S, 4)）の表面からの距離（(..., S)）。メッシュ・球の集まりの ignore_links の球は +inf。
     world["spheres"]（あれば）は動かない球の集まり [{"name", "spheres": (K, 4), "ignore_links"}]（休んでいるもう片方の腕）。"""
-    out = {c["name"]: sphere_cuboid_distance(S, c) for c in world["cuboid"]}
+    out = {}
+    for c in world["cuboid"]:
+        D = sphere_cuboid_distance(S, c)
+        # 箱にも ignore_links（2026-11-30 Shreyan: 下げた胸のカメラの箱が、動かない左腕の付け根 link0 の球に 2 mm 掛かり、全部の経路が止まった）
+        if c.get("ignore_links") and sphere_links:
+            D = np.where(np.array([l in c["ignore_links"] for l in sphere_links]), np.inf, D)
+        out[c["name"]] = D
     for sg in world.get("spheres") or []:
         D = sphere_spheres_distance(S, np.asarray(sg["spheres"], float))
         if sg.get("ignore_links") and sphere_links:

@@ -25,3 +25,6 @@ cuboid:
   chest_camera:
     dims: [0.10, 0.025, 0.025]
     pose: [0.0439, 0.0317, 0.6351, 0.1538, -0.6875, 0.7007, -0.1127]
+    # 下げたカメラは左の肩の付け根のすぐ横（本体に付いた動かない link0 の球に 2 mm 掛かる）。動かない物どうしなので link0 は見ない
+    # （本体のメッシュと同じ。経路計画と IK はもともと link0 を見ていない・grasp/curobo/planner.py の PLAN_DISABLE_LINKS）
+    ignore_links: [openarm_left_link0]
