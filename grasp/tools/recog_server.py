@@ -47,11 +47,18 @@ def main() -> int:
     import numpy as np
     from grasp import classification, segment
     from grasp.tools import thor_snap
-    model = segment._yoloe()  # YOLOE を読み込む
-    model.predict(source=np.zeros((480, 640, 3), np.uint8), save=False, verbose=False,
-                  device=os.environ.get("GRASP_RECOG_DEVICE", "cuda"))  # 1 回目の推論の CUDA の準備を済ませる
-    classification.classify_material(np.full((64, 64, 3), 128, np.uint8))  # SigLIP2 を読み込んで温める
-    print(f"[recog] YOLOE と SigLIP2 を読み込んで温めた（{time.time() - t0:.1f} 秒）。{a.bind} で待つ", flush=True)
+    # 温めるのは、立てたときの GRASP_SEGMENTER・GRASP_MATERIAL で選んだ物（2026-12-02 Sun）。回ごとの env で別の物に
+    # 切り替えたときは、その回で読み込む（Mirage は約 15 秒・YOLOE は約 1 秒・SigLIP2 は約 11 秒）
+    seg, mat = segment.segmenter_name(), classification.material_backend()
+    if seg == "yoloe":
+        model = segment._yoloe()  # YOLOE を読み込む
+        model.predict(source=np.zeros((480, 640, 3), np.uint8), save=False, verbose=False,
+                      device=os.environ.get("GRASP_RECOG_DEVICE", "cuda"))  # 1 回目の推論の CUDA の準備を済ませる
+    if "mirage" in (seg, mat):
+        from grasp import mirage_seg
+        mirage_seg.mirage_masks(np.full((480, 640, 3), 128, np.uint8))  # Mirage を読み込んで温める
+    classification.classify_material(np.full((64, 64, 3), 128, np.uint8))  # 材質のモデルを読み込んで温める
+    print(f"[recog] 切り出し {seg}・材質 {mat} を読み込んで温めた（{time.time() - t0:.1f} 秒）。{a.bind} で待つ", flush=True)
 
     import zmq
     sock = zmq.Context.instance().socket(zmq.REP)

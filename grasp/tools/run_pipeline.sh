@@ -248,7 +248,7 @@ prep_obj() {  # prep_obj <回> <回のフォルダ> <外す所 "x,y,r;..."> <腕
       ${ex:+--exclude-xy=$ex} --exclude-r 0.10)
   local so=""
   so=$({ inproc "$RECOG" snap thor_snap "${sa[@]}" || [ $? -ne 99 ] || GRASP_T_LAUNCH=$(now) $PY grasp/tools/thor_snap.py "${sa[@]}"; } 2>&1) || true
-  if [ ! -f "$D/object.npy" ] && ! echo "$so" | grep -qE "pick failed: (no candidates survived|YOLOE found no objects)"; then
+  if [ ! -f "$D/object.npy" ] && ! echo "$so" | grep -qE "pick failed: (no candidates survived|(YOLOE|Mirage) found no objects)"; then
     # 物が無いのではなく、切り出しが落ちた（常駐の誤り・Traceback など）: 新しいプロセスで 1 度だけやり直す
     echo "$so" | grep -vE "^\[snap\]|$NAME \|" | tail -3 | sed 's/^/[pipeline] 切り出しの誤り: /' || true
     echo "[pipeline] 切り出しが落ちた: 新しいプロセスでやり直す"
@@ -258,7 +258,7 @@ prep_obj() {  # prep_obj <回> <回のフォルダ> <外す所 "x,y,r;..."> <腕
   tev "2 segment+pick+material (thor_snap.py)" "$ts"
   LAST_SNAP_DROPS=$(echo "$so" | grep -oE "画面の縁に掛かるので外した mask [0-9]+ 個|床の面（RANSAC）の上の平らな領域として外した mask [0-9]+ 個" | paste -sd'・' || true)
   if [ ! -f "$D/object.npy" ]; then
-    if echo "$so" | grep -qE "pick failed: (no candidates survived|YOLOE found no objects)"; then
+    if echo "$so" | grep -qE "pick failed: (no candidates survived|(YOLOE|Mirage) found no objects)"; then
       [ -z "$force$pre" ] && echo "$k,$NAME,,,,,,nothing,$(el $t0)" >> "$LOG"; return 1
     fi
     echo "$so" | tail -3 | sed 's/^/[pipeline] 切り出しの誤り: /'

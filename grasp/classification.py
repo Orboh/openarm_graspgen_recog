@@ -76,9 +76,22 @@ def _load():
     return _MODEL
 
 
+MATERIAL_BACKENDS = ("siglip2", "mirage")
+
+
+def material_backend() -> str:
+    """材質を当てるモデル（GRASP_MATERIAL・既定 siglip2・2026-12-02 Sun）。知らない名前なら止める（黙って SigLIP2 に戻らない）。"""
+    s = os.environ.get("GRASP_MATERIAL", "siglip2").strip().lower()
+    if s not in MATERIAL_BACKENDS:
+        raise ValueError(f"GRASP_MATERIAL={s!r} は使えない（{'・'.join(MATERIAL_BACKENDS)} のどれか）")
+    return s
+
+
 def classify_material(crop_bgr: np.ndarray) -> tuple[str, float]:
     """
     Classify the material of an object given its cropped image in BGR format.
+
+    GRASP_MATERIAL=mirage なら grasp/mirage_seg.py の classify_material_mirage（Mirage の extract）を使う。既定は SigLIP2。
 
     Args:
         crop_bgr (np.ndarray): The cropped image of the object in BGR format.
@@ -87,6 +100,14 @@ def classify_material(crop_bgr: np.ndarray) -> tuple[str, float]:
         str: The predicted material label.
         float: The confidence score of the prediction.
     """
+    if material_backend() == "mirage":
+        from grasp.mirage_seg import classify_material_mirage
+        return classify_material_mirage(crop_bgr)
+    return classify_material_siglip2(crop_bgr)
+
+
+def classify_material_siglip2(crop_bgr: np.ndarray) -> tuple[str, float]:
+    """SigLIP2 のゼロショット（言い方ごとの logit を材質ごとに平均）。2026-12-02 までの classify_material の中身そのまま。"""
     import torch
     _t0 = time.time()  # 段ごとの時間（記録だけ・2026-11-25 Shreyan）
     processor, vision, tf, scale, bias, device = _load()

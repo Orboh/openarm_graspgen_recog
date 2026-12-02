@@ -224,7 +224,7 @@ def pick_target(a, img, depth, K, tbc, d):
     never sees, and never influences the choice of, any other candidate."""
     import glob
     import cv2
-    from grasp.segment import segment_object_frames
+    from grasp.segment import segment_masks
     from grasp.classification import classify_material
     from grasp.plan import floor_plane_base
 
@@ -237,12 +237,11 @@ def pick_target(a, img, depth, K, tbc, d):
     n = T[:3, :3].T @ nb; dd = float(db + nb @ T[:3, 3])  # camera frame: height = n·p + dd
 
     _t = time.time()
-    r = segment_object_frames(d)[0]
-    timing.event("snap/yoloe (load+predict)", _t, time.time())
-    if r.masks is None or len(r.masks.data) == 0:
-        raise RuntimeError("YOLOE found no objects in this frame")
-    masks = r.masks.data.cpu().numpy() > 0.5
-    confs = r.boxes.conf.cpu().numpy() if r.boxes is not None else np.ones(len(masks))
+    # 切り出しは GRASP_SEGMENTER（yoloe・mirage）で選ぶ（grasp/segment.py の segment_masks・2026-12-02 Sun）。ここから先は同じ
+    masks, confs, seg_info = segment_masks(d)
+    timing.event(f"snap/{seg_info['segmenter']} (load+predict)", _t, time.time())
+    if len(masks) == 0:  # この文言は run_pipeline.sh が「拾う物が無い」の合図として grep する。変えるときは両方を直す
+        raise RuntimeError(f"{ {'yoloe': 'YOLOE', 'mirage': 'Mirage'}[seg_info['segmenter']] } found no objects in this frame")
 
     v, u = np.mgrid[0:depth.shape[0], 0:depth.shape[1]]
     P_all = np.stack([(u - K[0, 2]) * depth / K[0, 0], (v - K[1, 2]) * depth / K[1, 1], depth], -1)
@@ -329,7 +328,9 @@ def pick_target(a, img, depth, K, tbc, d):
         cands.append({"mask": m, "pts": pts, "pb": pb, "src": src,
                      "top": float(np.percentile(pts @ n + dd, 90)),
                      "centroid": centroid, "radius": float(np.percentile(np.linalg.norm(pb[:, :2] - centroid, axis=1), 90)),
-                     "material": None, "mat_conf": None, "det_conf": float(confs[i])})
+                     "material": None, "mat_conf": None, "det_conf": float(confs[i]),
+                     # どの切り出しの mask か・Mirage が付けた名前（記録だけ・選ぶのには使わない・2026-12-02 Sun）
+                     "segmenter": seg_info["segmenter"], "seg_name": (seg_info.get("names") or [None] * len(full))[i]})
     timing.event("snap/masks → 3D candidates", _t_masks, time.time(), masks=len(full), cands=len(cands))
     _t_filt = time.time()
     if os.environ.get("GRASP_SNAP_DEBUG"):
@@ -423,7 +424,10 @@ def pick_target(a, img, depth, K, tbc, d):
     cv2.imwrite(os.path.join(d, "material_crop.png"), crop)
     _t = time.time()
     best["material"], best["mat_conf"] = classify_material(crop)
-    timing.event("snap/siglip (load+classify)", _t, time.time())
+    from grasp.classification import material_backend
+    best["material_by"] = material_backend()  # siglip2・mirage（GRASP_MATERIAL・2026-12-02 Sun）
+    timing.event("snap/siglip (load+classify)" if best["material_by"] == "siglip2" else f"snap/{best['material_by']} material",
+                 _t, time.time())
     best["mat_conf"] = float(best["mat_conf"])
 
     _t_save = time.time()

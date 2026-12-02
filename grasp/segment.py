@@ -121,6 +121,47 @@ def segment_object_frames(cap_dir: str, p: SegParams = SegParams(), return_debug
     return segmented_objects
 
 
+SEGMENTERS = ("yoloe", "mirage")
+
+
+def segmenter_name() -> str:
+    """どの切り出しを使うか（GRASP_SEGMENTER・既定 yoloe・2026-12-02 Sun）。知らない名前なら止める（黙って YOLOE に戻らない）。"""
+    s = os.environ.get("GRASP_SEGMENTER", "yoloe").strip().lower()
+    if s not in SEGMENTERS:
+        raise ValueError(f"GRASP_SEGMENTER={s!r} は使えない（{'・'.join(SEGMENTERS)} のどれか）")
+    return s
+
+
+def segment_masks(cap_dir: str):
+    """cap_dir の color.png → (masks (N, H, W) bool, confs (N,), info)。pick_target が切り出しの種類を気にしないための口（2026-12-02 Sun）。
+
+    yoloe: segment_object_frames（今までどおり・conf 0.25・segmentation/ に図を残す）。mask は YOLOE の大きさのまま返す
+           （pick_target が深度の大きさに直す）。
+    mirage: grasp/mirage_seg.py（describe の bitmap の mask・画像の大きさ）。返した物の名前と属性を cap_dir/mirage.json に残す。
+    info = {"segmenter": 名前, "names": [...]（mirage だけ）}
+    """
+    s = segmenter_name()
+    if s == "mirage":
+        import json
+        import cv2
+        from grasp import mirage_seg
+        img = cv2.imread(os.path.join(cap_dir, "color.png"))
+        if img is None:
+            raise RuntimeError(f"{cap_dir}/color.png が読めない")
+        masks, confs, names, descs = mirage_seg.mirage_masks(img)
+        with open(os.path.join(cap_dir, "mirage.json"), "w") as f:
+            json.dump([{"name": n, "score": c, "description": dsc, "px": int(m.sum())}
+                       for n, c, dsc, m in zip(names, confs.tolist(), descs, masks)], f, ensure_ascii=False, indent=1)
+        print(f"masks found: {len(masks)} (mirage)")
+        return masks, confs, {"segmenter": s, "names": names}
+    r = segment_object_frames(cap_dir)[0]
+    if r.masks is None or len(r.masks.data) == 0:
+        return np.zeros((0,) + tuple(r.orig_shape), bool), np.zeros(0), {"segmenter": s}
+    masks = r.masks.data.cpu().numpy() > 0.5
+    confs = r.boxes.conf.cpu().numpy() if r.boxes is not None else np.ones(len(masks))
+    return masks, confs, {"segmenter": s}
+
+
 def main():
     import open3d as o3d
 

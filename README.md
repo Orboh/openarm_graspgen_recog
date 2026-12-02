@@ -149,6 +149,9 @@ PYTHONPATH=.:~/work/GraspGenX ~/work/GraspGenX/.venv/bin/python grasp/plan.py <c
 - 流れの中で使うときは `live.py prepare --snap-args "--hmax 0.10 --target wood"`。`plan.json` に `target` が入り、手首カメラの位置合わせ（`run_grasp_servo.py`）にも同じ見分け方が渡る。オフラインの ENPIRE ループでは params の `"target": "wood"` を使う
 - 新しい物を足すときは json を 1 つ足し、`PYTHONPATH=. ~/work/GraspGenX/.venv/bin/python -m unittest discover -s tests -q` を通す
 - `--yoloe`（本 repo で追加）は別の選び方: YOLOE-26 のマスク + 孤立度・ロボットからの距離・積みの高さの規則で対象を決め、SigLIP2（`grasp/classification.py`）はその対象 1 つだけを後から材質で分ける。`--target` の色・大きさ指定より、見たことの無い物や材質の見分けが要るときに向く
+- Mirage に切り替える（2026-12-02・作業者: Sun・**試し中**）: `GRASP_SEGMENTER=mirage` で YOLOE の代わりに Mirage（Cactus-Compute・Apache-2.0・CPU で動く）の mask を使い、`GRASP_MATERIAL=mirage` で SigLIP2 の代わりに Mirage で材質を当てる。既定は今までどおり YOLOE と SigLIP2。対象の選び方（規則）は同じ。中身は `grasp/mirage_seg.py`。cactus-compute は `~/work/recog/.venv` に入れてあり、利用の統計は送らない（`CACTUS_TELEMETRY=0`）
+  - 実機の前に撮った回で比べる: `PYTHONPATH=$PWD ~/work/recog/.venv/bin/python grasp/tools/eval_perception.py run`（切り出し × 材質の 4 通り・`labels.html` で正解を付けて `report`）。粗い mask で掴み方が立たなくならないかは、GraspGenX のサーバーを立てて `eval_perception.py plan <out>`（腕は動かない）
+  - **結果（2026-12-02・撮った回 222・Sun が正解を付けた 79 回）: 既定（YOLOE + SigLIP2）のままにする。** 物の輪郭と材質の両方が正しかったのは YOLOE + SigLIP2 が 69/79（87%）、Mirage（conf 0.2・語あり）+ SigLIP2 が 51/74（69%）、Mirage だけ（切り出しも材質も）が 21〜28/73（29〜38%）。Mirage は選んだ物の 2〜4 割が物でなかった（テープ・札・マット）。材質は発泡・樹脂の 33 個中 30 個を metal にした。同じ物を選んだときの掴み方の立ちやすさは YOLOE とほぼ同じ（125 回中 105 対 108）。語を渡さないと約 2 割の回で物を 1 つも返さない（`grasp/mirage_seg.py` の注記）
 
 ## 回し方（腕が動くのは execute と batch だけ）
 
